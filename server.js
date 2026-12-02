@@ -1,6 +1,6 @@
 const {createKisQuoteService}=require('./services/kisQuoteService');
 const {buildAnalysisExtensions}=require('./services/analysisExtensions');
-const {readKisScreeningSnapshot,storedKisScreeningSnapshot,createKisRecommendationFastScreen}=require('./services/kisRecommendationDaily');
+const {readKisScreeningSnapshot,storedKisScreeningSnapshot,createKisRecommendationFastScreen,createScreeningSnapshotReuse}=require('./services/kisRecommendationDaily');
 const { dataFreshness, dateConsistency, sourceDate, withDataMetadata } = require('./services/dataFreshness');
 const {selectAnalysisPrice,analysisMetadata}=require('./services/analysisProvenance');
 const {assessRecommendationVolume,isIntradayVolumePending}=require('./services/recommendationVolumePolicy');
@@ -4494,11 +4494,12 @@ const recommendationScans=createRecommendationScans({
 registerRecommendationRoutes(app,recommendationScans);
 const expandedConfig=expandedSettings(process.env);
 const expandedUniverse=createRecommendationUniverse({headers:NAVER_HEADERS});
+const screeningSnapshotReuse=createScreeningSnapshotReuse();
 let currentFastScreen=null;
 const expandedRuns=createExpandedRecommendationRuns({
   getReuseContext:()=>scheduledSupply.reuseContext(),onCompleted:input=>autonomousKis.adopt(input),
   loadUniverse:async()=>{
-    currentFastScreen=createKisRecommendationFastScreen({fetchDaily:fetchKisDailyOHLCV});
+    currentFastScreen=createKisRecommendationFastScreen({fetchDaily:fetchKisDailyOHLCV,reuse:screeningSnapshotReuse});
     return expandedUniverse.load();
   },
   fastScreen:stock=>currentFastScreen.screen(stock),

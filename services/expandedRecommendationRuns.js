@@ -5,6 +5,7 @@ const {attachOutcomeBaseline}=require('./recommendationOutcomeBaseline');
 const {rankFastScreenResults}=require('./recommendationFastScreen');
 const {expandedRunFailureDiagnostic}=require('./expandedRunFailureDiagnostics');
 const {randomUUID}=require('node:crypto');
+const {performance}=require('node:perf_hooks');
 const {EXPANDED_HISTORY_VERSION,EXPANDED_POLICY_VERSION}=require('./recommendationHistory');
 const {EXPANDED_REUSE_TTL_MS,reuseKeyFor}=require('./expandedRecommendationReuse');
 
@@ -43,7 +44,7 @@ function createExpandedRecommendationRuns({
   history=null,codeVersion=null,deepLimit=DEFAULT_DEEP_LIMIT,
   fastConcurrency=DEFAULT_FAST_CONCURRENCY,deepConcurrency=DEFAULT_DEEP_CONCURRENCY,
   aiEnabled=false,analyze=null,now=Date.now,makeId=randomUUID,maxEntries=MAX_RUNS_IN_MEMORY,
-  logFailure=line=>console.warn(line),getReuseContext=()=>null,onCompleted=()=>{}
+  logFailure=line=>console.warn(line),logTiming=line=>console.info(line),getReuseContext=()=>null,onCompleted=()=>{}
 }){
   if(![loadUniverse,fastScreen,deepReview,rank,logFailure].every(x=>typeof x==='function'))throw problem('EXPANDED_RUN_CONFIG_INVALID');
   if(!Number.isInteger(deepLimit)||deepLimit<20||deepLimit>60||
@@ -136,6 +137,7 @@ function createExpandedRecommendationRuns({
     const run={...compatibility,reuseKey,runId,scanId:runId,protocolVersion:RUN_PROTOCOL,status:'QUEUED',
       reused:false,reuseTtlMs:EXPANDED_REUSE_TTL_MS,
       failureStage:null,failureReason:null,failureDiagnostic:null,
+      timingsMs:{universe:null,fastScreen:null,deepReview:null,ai:null,total:null},
       scanStartedAt:timestamp(),scanCompletedAt:null,
       stats:{universeCount:0,fastCompleted:0,fastFailed:0,fastInsufficient:0,
         deepTargetCount:0,deepCompleted:0,deepFailed:0,finalCandidateCount:0},
@@ -146,6 +148,8 @@ function createExpandedRecommendationRuns({
     activeId=runId;
     run.work=Promise.resolve().then(async()=>{
       let failureStage='UNIVERSE_LOAD',universeSnapshot=null;
+      const started=performance.now();let phase=started;
+      const mark=key=>{const at=performance.now();run.timingsMs[key]=Math.round(at-phase);phase=at;};
       try{
         run.status='FAST_SCREENING';
         const snapshot=await loadUniverse();
@@ -163,6 +167,7 @@ function createExpandedRecommendationRuns({
         run.requestStats.universeRequests=snapshot.requestCount??0;
         run.requestStats.officialTypeRequests=snapshot.officialTypeRequests??0;
         run.stats.universeCount=500;
+        mark('universe');
         failureStage='FAST_SCREEN';
         const screened=await mapBounded(snapshot.stocks,fastConcurrency,async(stock,index)=>{
           try{
@@ -196,6 +201,7 @@ function createExpandedRecommendationRuns({
           status:x.status==='READY'?(chosen.has(x.symbol)?'DEEP_REVIEW_SELECTED':'NOT_DEEP_REVIEWED'):x.status
         }));
         run.stats.deepTargetCount=deepTargets.length;
+        mark('fastScreen');
         run.status='DEEP_REVIEWING';
         failureStage='DEEP_REVIEW';
         const deep=await mapBounded(deepTargets,deepConcurrency,async(stock)=>{
@@ -223,6 +229,7 @@ function createExpandedRecommendationRuns({
         const valid=deep.filter(x=>x.item).map(x=>x.item);
         const ranked=rank(valid);
         if(!Array.isArray(ranked)||ranked.length!==valid.length)throw problem('EXPANDED_DEEP_RANK_INVALID');
+        mark('deepReview');
         run.recommendations=ranked;
         run.deepFailures=deep.filter(x=>x.failure).map(x=>x.failure);
         run.stats.finalCandidateCount=ranked.filter(x=>['PRIORITY_CANDIDATE','CHASE_CAUTION','WATCH_CANDIDATE'].includes(x.grade)).length;
@@ -249,6 +256,7 @@ function createExpandedRecommendationRuns({
           failureStage='AI_EXPLANATION';
           const targets=ranked.filter(x=>['PRIORITY_CANDIDATE','CHASE_CAUTION'].includes(x.grade)).slice(0,3);
           if(targets.length){
+            phase=performance.now();
             run.status='AI_EXPLAINING';
             run.aiStatus='IN_PROGRESS';
             let aiStartReady=run.history.status!=='FAILED';
@@ -273,6 +281,7 @@ function createExpandedRecommendationRuns({
                 attemptUsed:run.ai?.attemptUsed??null});}
               catch{run.history={status:'FAILED',reason:'HISTORY_AI_WRITE_FAILED'};}
             }
+            mark('ai');
           }else{
             run.aiStatus='NOT_REQUIRED';
             if(run.history.status==='STORED'){
@@ -301,6 +310,8 @@ function createExpandedRecommendationRuns({
           'UNIVERSE_PROVIDER_RESPONSE_INVALID'].includes(error.code))
           run.requestStats.failedRequests++;
       }finally{
+        run.timingsMs.total=Math.round(performance.now()-started);
+        try{logTiming('[K-Stock AI] Expanded recommendation timing '+JSON.stringify({status:run.status,timingsMs:run.timingsMs,requestStats:run.requestStats}));}catch{}
         if(activeId===runId)activeId=null;
       }
     });
