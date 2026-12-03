@@ -64,7 +64,7 @@ export function expandedRunFailureMessage(run){
   };
 }
 
-export default function ExpandedRecommendation({service,onHistory,onSelect,aiEnabled=false,supplyView,onSupplySource}){
+export default function ExpandedRecommendation({service,onHistory,onSelect,aiEnabled=false,supplyView,onSupplySource,manualOnly=false}){
   const [run,setRun]=useState(null);
   const [saved,setSaved]=useState(null);
   const [storage,setStorage]=useState(null);
@@ -75,6 +75,7 @@ export default function ExpandedRecommendation({service,onHistory,onSelect,aiEna
   useEffect(()=>{onSupplySource?.(runId&&run.status!=='FAILED'&&run.status!=='INTERRUPTED_UNKNOWN'?{mode:'expanded500',id:runId}:null);},[runId,run?.status,onSupplySource]);
   useEffect(()=>()=>onSupplySource?.(null),[onSupplySource]);
   useEffect(()=>{
+    if(manualOnly)return;
     let alive=true;
     service.getHistory({page:1}).then(async list=>{
       if(!alive)return;
@@ -91,7 +92,7 @@ export default function ExpandedRecommendation({service,onHistory,onSelect,aiEna
         .catch(()=>{if(alive)setError('이전 진행 상태를 확인할 수 없습니다. 서버 재시작 또는 실행 기록 만료 가능성이 있습니다. 새 분석은 자동 시작하지 않습니다.');});
     }
     return()=>{alive=false;generation.current++;};
-  },[service]);
+  },[service,manualOnly]);
   useEffect(()=>{
     if(!runId||terminal.has(run.status))return undefined;
     const current=++generation.current;
@@ -112,20 +113,21 @@ export default function ExpandedRecommendation({service,onHistory,onSelect,aiEna
   const start=useCallback(async()=>{
     if(starting||run&&!terminal.has(run.status))return;
     setStarting(true);setError(null);
+    if(manualOnly)setRun(null);
     try{
       const next=await service.startExpandedRun();
-      window.sessionStorage.setItem('expandedRecommendationRunId',next.runId);
+      if(!manualOnly)window.sessionStorage.setItem('expandedRecommendationRunId',next.runId);
       setRun(next);
     }catch(e){setError(e.message||'확장 분석을 시작하지 못했습니다.');}
     finally{setStarting(false);}
-  },[service,starting,run]);
+  },[service,starting,run,manualOnly]);
   const currentRun=run?.status==='COMPLETED'||run?.status==='PARTIAL'?run:null;
-  const latestKis=['KIS_INTRADAY_ESTIMATE','KIS_DAILY_INVESTOR'].includes(supplyView?.provider)&&supplyView.status==='STORED'?supplyView:null;
-  const display=latestKis&&(!currentRun||Date.parse(latestKis.scanCompletedAt)>=Date.parse(currentRun.scanCompletedAt))?
+  const latestKis=!manualOnly&&['KIS_INTRADAY_ESTIMATE','KIS_DAILY_INVESTOR'].includes(supplyView?.provider)&&supplyView.status==='STORED'?supplyView:null;
+  const display=manualOnly?currentRun:latestKis&&(!currentRun||Date.parse(latestKis.scanCompletedAt)>=Date.parse(currentRun.scanCompletedAt))?
     latestKis:currentRun??saved;
   const failure=run?.status==='FAILED'?expandedRunFailureMessage(run):null;
   const stats=display?.stats;
-  const projected=display===run?projectRecommendationData(display,supplyView,runId):display;
+  const projected=!manualOnly&&display===run?projectRecommendationData(display,supplyView,runId):display;
   const candidates=projected?.recommendations??projected?.all??[];
   const actual=candidates.filter(x=>['PRIORITY_CANDIDATE','CHASE_CAUTION','WATCH_CANDIDATE'].includes(x.grade));
   const waiting=['KIS_INTRADAY_ESTIMATE','KIS_DAILY_INVESTOR'].includes(display?.provider)?candidates.filter(x=>!actual.includes(x)&&x.supplyAssessment?.status!=='READY'):[];
@@ -178,6 +180,6 @@ export default function ExpandedRecommendation({service,onHistory,onSelect,aiEna
         <p className="home-warning">1단계에서 정밀분석 대상이 아닌 종목은 정책상 탈락으로 판정하지 않았습니다. 자료 부족·조회 실패와 조건 미충족은 별도 상태입니다.</p>
       </details>
     </div>}
-    {!display&&!run&&<p className="home-state">저장된 확장 분석이 없습니다. 새 분석은 버튼을 눌렀을 때만 시작합니다.</p>}
+    {!display&&!run&&<p className="home-state">{manualOnly?'500종목 분석 요청을 누르면 추천 결과가 여기에 표시됩니다.':'저장된 확장 분석이 없습니다. 새 분석은 버튼을 눌렀을 때만 시작합니다.'}</p>}
   </section>;
 }

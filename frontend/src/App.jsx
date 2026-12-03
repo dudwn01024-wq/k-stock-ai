@@ -4,6 +4,7 @@ import ObservationPanel from './ObservationPanel.jsx';
 import CandidateOverview from './CandidateOverview.jsx';
 import RecommendationHistory from './RecommendationHistory.jsx';
 import ExpandedRecommendation from './ExpandedRecommendation.jsx';
+import {FavoriteToggle} from './StockFavorites.jsx';
 import HoldingGuidance from './HoldingGuidance.jsx';
 import IntradaySupplyPanel from './IntradaySupplyPanel.jsx';
 import AutonomousSupplyPanel from './AutonomousSupplyPanel.jsx';
@@ -825,10 +826,12 @@ export default function App({routeSymbol=null,onNavigateStock=()=>{}}={}) {
       </div>
 
       <main className="flex-1 p-4 lg:p-8 max-w-7xl mx-auto w-full space-y-6">
-        <AutonomousSupplyPanel symbol={activeSymbol} source={isStockRoute?null:scheduledSource} apiBase={API_BASE_URL} onSnapshot={applyScheduledSupply}/>
+        <AutonomousSupplyPanel showPanel={false} symbol={activeSymbol} source={isStockRoute?null:scheduledSource} apiBase={API_BASE_URL} onSnapshot={applyScheduledSupply}/>
         {isStockRoute&&<a href="/" className="home-secondary inline-flex items-center">메인으로</a>}
+        <a href="/favorites" className="home-secondary inline-flex items-center">★ 즐겨찾기</a>
+        {showDetail&&quoteData?.symbol===activeSymbol&&/^\d{6}$/.test(activeSymbol)&&<FavoriteToggle symbol={activeSymbol} name={activeIdentity.name}/>}
         {!isStockRoute && activeTab !== 'paper' && historyOpen && <RecommendationHistory service={backendService} onBack={()=>setHistoryOpen(false)}/>}
-        {!isStockRoute && activeTab !== 'paper' && !historyOpen && recommendationMode==='expanded500' && <ExpandedRecommendation service={backendService} aiEnabled={expandedAiEnabled} onSelect={handlePopularStock} supplyView={supplyView} onSupplySource={setExpandedSupplySource} onHistory={()=>{setActiveTab('home');setHistoryOpen(true);}} />}
+        {!isStockRoute && activeTab !== 'paper' && !historyOpen && recommendationMode==='expanded500' && <ExpandedRecommendation manualOnly service={backendService} aiEnabled={expandedAiEnabled} onSelect={handlePopularStock} supplyView={supplyView} onSupplySource={setExpandedSupplySource} onHistory={()=>{setActiveTab('home');setHistoryOpen(true);}} />}
         {!isStockRoute && activeTab !== 'paper' && !historyOpen && recommendationMode==='legacy50' && <CandidateOverview data={recommendationData} loading={recommendationLoading}
           error={recommendationError} aiData={recommendationAIData} aiLoading={recommendationAILoading} aiError={recommendationAIError} onSelect={handlePopularStock} onRefresh={loadRecommendations} onHistory={()=>{setActiveTab('home');setHistoryOpen(true);}} />}
         {!isStockRoute && activeTab !== 'paper' && !historyOpen && !recommendationMode && <p role={recommendationModeError?'alert':'status'} className="home-warning">{recommendationModeError||'추천 실행 모드를 확인하는 중입니다…'}</p>}

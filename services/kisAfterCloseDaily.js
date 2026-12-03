@@ -4,7 +4,7 @@ const {POLICY,phaseAt,validDay,retryable}=require('./kisAfterClosePolicy');
 const {validDailySnapshot}=require('./kisDailyInvestor');
 const {isNaverKrStockItemCode}=require('./naverKrStockItemCode');
 function createAfterCloseDaily({enabled=false,startDate=null,quota,adapter,now=Date.now,getScope=()=>({}),getStored=()=>null,
-  onResult=()=>{},onReport=()=>{},audit=()=>{}}={}){
+  onResult=()=>{},onReport=()=>{},audit=()=>{},eligible=()=>true}={}){
   let running=false,lastReport=null,lastSignature=null;
   function readiness(){const clock=kst(now()),scope=getScope(),budget=quota?.status(),market=scope.calendarState;
     const reason=!enabled?'DAILY_AFTER_CLOSE_DISABLED':!validDay(startDate)?'DAILY_AFTER_CLOSE_START_DATE_REQUIRED':
@@ -18,7 +18,7 @@ function createAfterCloseDaily({enabled=false,startDate=null,quota,adapter,now=D
   }
   function authorized(symbol,input){const r=readiness(),clock=kst(now()),phase=phaseAt(clock),plan=quota?.status().dailyClose;
     return r.ready&&phase&&input.protocolVersion===POLICY.version&&input.targetDate===clock.date&&input.pass===phase.pass&&
-      plan?.id===input.operationId&&plan.sourceAnalysisId===input.sourceAnalysisId&&plan.symbols.includes(symbol);
+      plan?.id===input.operationId&&plan.sourceAnalysisId===input.sourceAnalysisId&&plan.symbols.includes(symbol)&&eligible(symbol);
   }
   const outcome=snapshot=>({status:snapshot.status,reason:snapshot.reason??null,sourceTradeDate:snapshot.sourceTradeDate??null,observedAt:snapshot.observedAt??null});
   function stored(symbol,date){const value=getStored(symbol,date);return validDailySnapshot(value)&&value.status==='READY'&&value.sourceTradeDate===date?value:null;}
@@ -32,7 +32,7 @@ function createAfterCloseDaily({enabled=false,startDate=null,quota,adapter,now=D
           {symbol,status:'PENDING',reason:override??'NOT_ATTEMPTED',sourceTradeDate:null,observedAt:null};
     });
     const success=results.filter(x=>x.status==='READY').length,attempts=Object.values(plan.attempts),clock=kst(now());
-    const canTry=pass=>plan.symbols.some(symbol=>!stored(symbol,plan.targetDate)&&!plan.attempts[symbol+':'+pass]&&
+    const canTry=pass=>plan.symbols.some(symbol=>eligible(symbol)&&!stored(symbol,plan.targetDate)&&!plan.attempts[symbol+':'+pass]&&
       (pass===0||!plan.attempts[symbol+':0']||retryable(plan.attempts[symbol+':0'].outcome)));
     const status=success===results.length?'COMPLETED':override??(clock?.date!==plan.targetDate||clock.minute>=POLICY.windows[1].end?'PARTIAL':
       phase?.pass===1?(canTry(1)?'RECHECKING':'PARTIAL'):phase&&canTry(0)?'RUNNING':canTry(1)?'WAITING_RECHECK':'PARTIAL');
@@ -61,7 +61,7 @@ function createAfterCloseDaily({enabled=false,startDate=null,quota,adapter,now=D
       if(plan.targetDate!==clock.date)return {queried:false,reason:'DAILY_AFTER_CLOSE_NO_BACKFILL'};
       if(!phase){report(plan,null);return {queried:false,reason:'DAILY_AFTER_CLOSE_OUTSIDE_WINDOW'};}
       const budget=quota.status();if(now()<budget.nextAt)return {queried:false,reason:'DAILY_AFTER_CLOSE_PACED'};
-      const symbol=plan.symbols.find(symbol=>!stored(symbol,plan.targetDate)&&!plan.attempts[symbol+':'+phase.pass]&&
+      const symbol=plan.symbols.find(symbol=>eligible(symbol)&&!stored(symbol,plan.targetDate)&&!plan.attempts[symbol+':'+phase.pass]&&
         (phase.pass===0||!plan.attempts[symbol+':0']||retryable(plan.attempts[symbol+':0'].outcome)));
       if(!symbol){report(plan,phase);return {queried:false,reason:'DAILY_AFTER_CLOSE_PASS_COMPLETE'};}
       if(budget.queriesReservedToday>=610||budget.httpReservedToday+2>1220){report(plan,phase,'WAITING_BUDGET');return {queried:false,reason:'DAILY_AFTER_CLOSE_BUDGET_UNAVAILABLE'};}

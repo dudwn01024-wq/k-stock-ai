@@ -10,6 +10,7 @@ export const PUBLIC_PAGE_METADATA=Object.freeze({
 });
 export function getPageMeta(path='/',stockName=null){
   const clean=typeof path==='string'?path.split(/[?#]/)[0].replace(/\/+$/,'')||'/':'/';
+  if(clean==='/favorites')return {title:'즐겨찾기 | K-Stock AI',description:'내가 등록한 종목의 개인용 저장 화면입니다.',canonical:null,robots:'noindex,nofollow'};
   const stock=/^\/stocks\/\d{6}$/.test(clean);
   // Invalid symbols and unknown URLs are error screens, never home aliases.
   // A syntactically valid six-digit symbol retains its unresolved-stock policy.

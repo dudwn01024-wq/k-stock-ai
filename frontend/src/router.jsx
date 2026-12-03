@@ -1,6 +1,7 @@
 import React from 'react';
 import { createBrowserRouter } from 'react-router-dom';
 import StockAppRoute from './StockAppRoute.jsx';
+import StockFavorites from './StockFavorites.jsx';
 import PageMeta from './components/PageMeta.jsx';
 import PublicPageLayout from './components/PublicPageLayout.jsx';
 import {AboutPage,AnalysisMethodPage,DataSourcesPage,InvestmentNoticePage,PrivacyPage} from './pages/PublicPages.jsx';
@@ -9,6 +10,7 @@ import {AboutPage,AnalysisMethodPage,DataSourcesPage,InvestmentNoticePage,Privac
 const staticPage=(path,page)=><><PageMeta path={path}/>{page}</>;
 export const publicRoutes = [
   { path: '/', element: <StockAppRoute /> },
+  { path: '/favorites', element: <StockFavorites /> },
   { path: '/stocks/:symbol', element: <StockAppRoute /> },
   { path: '/about', element: staticPage('/about', <AboutPage />) },
   { path: '/analysis-method', element: staticPage('/analysis-method', <AnalysisMethodPage />) },

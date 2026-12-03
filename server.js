@@ -4513,14 +4513,47 @@ const expandedRuns=createExpandedRecommendationRuns({
 });
 registerExpandedRecommendationRoutes(app,expandedRuns,{mode:recommendationUniverseMode,history:recommendationHistory});
 registerLatestKisRecommendations(app,autonomousKis);
-autonomousKis.start(); // Explicit new switch defaults OFF; no browser/session/registration dependency.
+// Same private site and disk. Favorites refresh is explicitly opt-in and never runs alongside the old scheduler.
+const favoriteAutomatic=process.env.KSTOCK_FAVORITES_AUTO_REFRESH_ENABLED==='true';
+const {createFavoriteStore,createFavoriteRefresh,registerFavoriteRoutes}=require('./services/stockFavorites');
+const {createKisDailyInvestor}=require('./services/kisDailyInvestor');
+const favoriteStore=createFavoriteStore({directory:'/var/data/k-stock-favorites-v1',verifyStorage:()=>scheduledQuota.status().ready===true});
+favoriteStore.open();
+const favoriteCalendarEnv=process.env.KSTOCK_FAVORITES_STANDARD_OPEN_DATES===undefined?process.env:{
+  ...process.env,KIS_SCHEDULED_SUPPLY_ENABLED:'true',
+  KIS_SCHEDULED_SUPPLY_STANDARD_OPEN_DATES:process.env.KSTOCK_FAVORITES_STANDARD_OPEN_DATES
+};
+const favoriteDates=new Set(require('./services/kisIntradaySupplyPolicy').loadScheduledSupplySettings(favoriteCalendarEnv).marketDates);
+const favoriteNews=require('./services/naverMarketData').createNaverMarketData({
+  fetchImpl:(url,options)=>fetch(url,{...options,signal:AbortSignal.timeout(10000),redirect:'error'})});
+const favoriteRefresh=createFavoriteRefresh({enabled:favoriteAutomatic,startDate:process.env.KSTOCK_FAVORITES_AUTO_START_DATE,
+  quota:scheduledQuota,store:favoriteStore,calendar:date=>favoriteDates.has(date)?'STANDARD_OPEN':'UNKNOWN',
+  canRun:()=>!expandedRuns.isRunning(),
+  makeAdapter:authorize=>createKisDailyInvestor({env:process.env,quota:scheduledQuota,authorize}),
+  readMarket:symbol=>readKisScreeningSnapshot(symbol,{fetchDaily:fetchKisDailyOHLCV}),
+  readNews:favoriteNews.fetchStockNewsBySymbol});
+registerFavoriteRoutes(app,{store:favoriteStore,refresh:favoriteRefresh});
+if(favoriteAutomatic){
+  let lastFavoriteRefreshSummary;
+  const reportFavoriteRefresh=()=>{
+    const summary=JSON.stringify(favoriteRefresh.summary());
+    if(summary!==lastFavoriteRefreshSummary){
+      console.log('[K-Stock AI] Favorite refresh summary '+summary);
+      lastFavoriteRefreshSummary=summary;
+    }
+  };
+  reportFavoriteRefresh();
+  setInterval(()=>favoriteRefresh.tick()
+    .catch(()=>console.warn('[K-Stock AI] Favorite refresh paused for this tick')),2000).unref();
+  setInterval(reportFavoriteRefresh,60000).unref();
+}else autonomousKis.start(); // Existing live behavior is preserved until explicit opt-in.
 const autonomousKisStartup=autonomousKis.status();
 console.log('[K-Stock AI] Autonomous KIS startup '+JSON.stringify({enabled:autonomousKisStartup.enabled,scoreEnabled:autonomousKisStartup.scoreEnabled,
   candidatePoolCount:autonomousKisStartup.candidatePoolCount,sourceAnalysisId:autonomousKisStartup.sourceAnalysisId,storage:kisRecommendationStore.status()}));
 console.log('[K-Stock AI] After-close KIS readiness '+JSON.stringify(autonomousKis.afterCloseStatus()));
 console.log('[K-Stock AI] Daily after-close KIS schedule '+JSON.stringify(autonomousKis.dailyScheduleStatus()));
 console.log('[K-Stock AI] Restored KIS observations '+JSON.stringify(autonomousKis.restorationEvidence()));
-autonomousKis.runAfterCloseOnce().catch(()=>console.error('[K-Stock AI] After-close KIS startup failed'));
+if(!favoriteAutomatic)autonomousKis.runAfterCloseOnce().catch(()=>console.error('[K-Stock AI] After-close KIS startup failed'));
 registerHistoryRoutes(app,recommendationHistory,()=>[
   ...recommendationScans.pendingIds(),...expandedRuns.pendingIds()
 ]);

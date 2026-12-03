@@ -2,7 +2,7 @@ import React,{useEffect,useRef,useState} from 'react';
 import {readEstimate} from './utils/intradaySupply.js';
 import {detailSupplyPresentation} from './utils/detailSupply.js';
 import './intraday-supply.css';
-export default function AutonomousSupplyPanel({symbol,source,apiBase='/api',onSnapshot}){
+export default function AutonomousSupplyPanel({symbol,source,apiBase='/api',onSnapshot,showPanel=true}){
   const [view,setView]=useState(null),[error,setError]=useState(null);
   const callback=useRef(onSnapshot);callback.current=onSnapshot;
   useEffect(()=>{let alive=true,timer;const controller=new AbortController();
@@ -13,6 +13,7 @@ export default function AutonomousSupplyPanel({symbol,source,apiBase='/api',onSn
     }
     read();return()=>{alive=false;clearTimeout(timer);controller.abort();};
   },[symbol,source?.id,apiBase]);
+  if(!showPanel)return null;
   const schedule=view?.scheduling,storage=view?.storage;
   const selected=detailSupplyPresentation(view,symbol);
   const closeStatus={RUNNING:'수집 중',RECHECKING:'당일 행 재확인 중',WAITING_RECHECK:'17:10 당일 행 재확인 대기',WAITING_BUDGET:'기존 일일 호출 예산 소진 · 보완 보류',COMPLETED:'수집 완료',PARTIAL:view?.afterClose?.success===0?'당일 유효자료 미확인':'일부 자료 미확인'};

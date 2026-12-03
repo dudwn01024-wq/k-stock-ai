@@ -164,6 +164,32 @@ test('TEST_ONLY page mount and reread load only saved results and never start a 
   assert.deepEqual(calls,{getHistory:2,getHistoryDetail:2});
 });
 
+
+test('TEST_ONLY production manual mode does not load old results or a remembered run; only a click can show a result',async()=>{
+  const states=[],refs=[],effects=[];let index=0,ri=0,started=0;
+  const react={...React,useState:initial=>{const slot=index++;if(!(slot in states))states[slot]=initial;
+    return [states[slot],v=>{states[slot]=v;}];},useRef:()=>refs[ri++]??(refs[ri-1]={current:0}),
+    useEffect:fn=>effects.push(fn),useCallback:fn=>fn};
+  const disallowed=()=>assert.fail('TEST_ONLY_HISTORY_OR_RESTORE_FORBIDDEN');
+  const wnd={sessionStorage:{getItem:disallowed,setItem:disallowed}};
+  const incoming={runId:'TEST-ONLY-MANUAL',status:'COMPLETED',stats:{universeCount:500,finalCandidateCount:1},recommendations:[candidate()]};
+  const service={getHistory:disallowed,getHistoryDetail:disallowed,getExpandedRun:disallowed,startExpandedRun:async()=>{started++;return incoming;}};
+  const component=loader(react,wnd)(require.resolve('../frontend/src/ExpandedRecommendation.jsx')).default;
+  const supplies={provider:'KIS_DAILY_INVESTOR',status:'STORED',scanCompletedAt:'2099-01-01T00:00:00Z',
+    recommendations:[{...candidate(),stockName:'TEST_ONLY_BACKGROUND_ONLY'}]};
+  const props={manualOnly:true,service,supplyView:supplies};
+  const entry=()=>{index=0;ri=0;effects.length=0;return component(props);};
+  const init=entry(),html=renderToStaticMarkup(init);
+  assert.match(html,/500종목 분석 요청을 누르면/);assert.doesNotMatch(html,/expanded-counts|TEST_ONLY_BACKGROUND_ONLY|TEST_ONLY 합성 후보/);
+  effects.map(fn=>fn());assert.equal(started,0);
+  let button;const walk=node=>{if(!node||typeof node!=='object')return;if(node.type==='button'&&node.props.className?.includes('expanded-start'))button=node;
+    React.Children.forEach(node.props?.children,walk);};walk(init);assert.ok(button);
+  await button.props.onClick();assert.equal(started,1);
+  const result=renderToStaticMarkup(entry());assert.match(result,/조회 대상 <strong>500/);assert.match(result,/TEST_ONLY 합성 후보/);
+  assert.doesNotMatch(result,/TEST_ONLY_BACKGROUND_ONLY/);
+  states[0]={...incoming,status:'FAILED'};assert.doesNotMatch(renderToStaticMarkup(entry()),/expanded-counts|TEST_ONLY 합성 후보/);
+});
+
 function renderHome({run=null,saved=null}){
   let index=0;const react={...React,useState:()=>[index++===0?run:index===2?saved:null,()=>{}],
     useEffect:()=>{},useCallback:fn=>fn,useRef:()=>({current:0})};

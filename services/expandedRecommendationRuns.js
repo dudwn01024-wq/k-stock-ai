@@ -324,7 +324,7 @@ function createExpandedRecommendationRuns({
   }
   const pendingIds=()=>[...runs].filter(([,run])=>run.status==='AI_EXPLAINING')
     .map(([runId])=>runId);
-  return {start,get,wait,pendingIds,settings:{deepLimit,fastConcurrency,deepConcurrency,aiEnabled}};
+  return {start,get,wait,pendingIds,isRunning:()=>activeId!==null,settings:{deepLimit,fastConcurrency,deepConcurrency,aiEnabled}};
 }
 function registerExpandedRecommendationRoutes(app,store,{mode='legacy50',history=null}={}){
   const wrap=operation=>async(req,res)=>{
