@@ -44,7 +44,11 @@ export async function startPrivateSiteClient(mount,{window:win=window,document:d
       lock();
     }catch{if(session){button.disabled=false;label.textContent='연결을 해제하지 못했어요. 다시 눌러 주세요.';}}
   });
-  bar.append(label,button);doc.body.prepend(bar);
+  bar.append(label,button);
+  if(session.registered!==true&&session.enrollmentAvailable===true){
+    const link=doc.createElement('a');link.href='/connect';link.textContent='일회용 연결 코드 입력';bar.append(link);
+  }
+  doc.body.prepend(bar);
   win.addEventListener('pagehide',hide);
   win.addEventListener('pageshow',event=>{if(event.persisted)void check();});
   doc.addEventListener('visibilitychange',()=>{if(doc.visibilityState==='visible')void check();});

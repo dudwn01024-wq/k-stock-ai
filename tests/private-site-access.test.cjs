@@ -169,7 +169,7 @@ test('TEST_ONLY browser connection requires explicit same-origin POST; unregiste
   const body=await landing.text();assert.match(body,/이 브라우저 연결/);assert.ok(!body.includes(d.token));
   assert.match(landing.headers.get('x-robots-tag'),/noindex/);assert.match(landing.headers.get('referrer-policy'),/no-referrer/);
   assert.equal((await f.request('/connect?token=TEST_ONLY')).status,404);
-  assert.doesNotMatch(await (await f.request('/login')).text(),/type="password"/);
+  const login=await (await f.request('/login')).text();assert.doesNotMatch(login,/type="password"/);assert.match(login,/href="\/connect"/);
   const guest=await f.request('/favorites');assert.equal(guest.status,303);
   assert.equal((await f.request('/api/future-data')).status,401);
   const connect=(token,headers={})=>f.request('/api/site-access/connect',{method:'POST',headers:{'content-type':'application/json',origin,...headers},body:JSON.stringify({token})});
@@ -183,4 +183,31 @@ test('TEST_ONLY browser connection requires explicit same-origin POST; unregiste
   assert.equal((await f.request('/api/future-data',{headers:{cookie}})).status,403);
   assert.equal((await f.request('/api/site-access/logout',{method:'POST',headers:{cookie,origin,'x-site-csrf':csrfToken}})).status,204);
   assert.equal((await f.request('/favorites',{headers:{cookie}})).status,303);assert.equal(f.calls(),0);
+});
+
+test('TEST_ONLY pasted app code is submitted only intentionally, without writing it to navigation or storage',async()=>{
+  const vm=require('node:vm'),{deviceJs,deviceHtml}=require('../services/siteDevicePage');
+  const token='B'.repeat(43),page=deviceHtml(true);
+  assert.match(page,/<input id="pair-code" type="password" maxlength="43" autocomplete="off"/);
+  assert.doesNotMatch(page,/<input[^>]+\sname=/);
+  assert.doesNotMatch(deviceHtml(false),/pair-code/);
+  function run(fragment,status){
+    const listener=()=>({value:'',disabled:true,hidden:true,textContent:'',addEventListener(n,fn){this[n]=fn;}});
+    const elements=Object.fromEntries(['pair-form','connect','pair-status','pair-code','pair-code-entry'].map(k=>[k,listener()]));
+    const requests=[],history=[],navigation=[];
+    vm.runInNewContext(deviceJs,{document:{getElementById:id=>elements[id]},window:{
+      location:{hash:fragment,replace:x=>navigation.push(x)},history:{replaceState:(a,b,c)=>history.push(c)}},
+      fetch:async(url,options)=>{requests.push({url,options});return {status,ok:status===200};}});
+    return {form:elements['pair-form'],button:elements.connect,input:elements['pair-code'],entry:elements['pair-code-entry'],requests,history,navigation};
+  }
+  const f=run('',200);assert.equal(f.entry.hidden,false);assert.equal(f.button.disabled,true);
+  const evt={preventDefault(){}};
+  f.input.value='bad';f.input.input();await f.form.submit(evt);assert.equal(f.requests.length,0);
+  f.input.value=token;f.input.input();assert.equal(f.button.disabled,false);assert.equal(f.requests.length,0);
+  await f.form.submit(evt);assert.equal(f.requests.length,1);assert.equal(f.requests[0].url,'/api/site-access/connect');
+  assert.equal(f.requests[0].options.body,JSON.stringify({token}));assert.equal(f.requests[0].options.credentials,'same-origin');
+  assert.equal(f.input.value,'');assert.deepEqual(f.history,[]);assert.deepEqual(f.navigation,['/']);
+  const b=run('#'+token,401);assert.deepEqual(b.history,['/connect']);assert.equal(b.entry.hidden,true);
+  assert.equal(b.requests.length,0);await b.form.submit(evt);assert.equal(b.entry.hidden,false);assert.equal(b.input.value,'');
+  assert.equal(b.button.disabled,true);assert.deepEqual(b.navigation,[]);
 });

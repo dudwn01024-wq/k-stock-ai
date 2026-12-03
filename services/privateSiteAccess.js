@@ -79,7 +79,7 @@ function createPrivateSiteAccess({env={},now=Date.now,random=()=>crypto.randomBy
 }
 function installPrivateSite(app,{env={},access=createPrivateSiteAccess({env}),dist=path.resolve(__dirname,'../frontend/dist')}={}){
   const express=require('express'),{loginHtml,loginScript,loginCss}=require('./privateSiteLogin');
-  const {deviceHtml,deviceJs}=require('./siteDevicePage');
+  const {deviceHtml,deviceJs,connectLink}=require('./siteDevicePage');
   const strictCsp="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
   const deny=(res,error)=>{const status=[401,403,429,503].includes(error?.status)?error.status:503;
     if(status===429)res.set('Retry-After',String(WINDOW_MS/1000));return res.status(status).json({error:error?.code??'SITE_ACCESS_UNAVAILABLE'});};
@@ -91,7 +91,9 @@ function installPrivateSite(app,{env={},access=createPrivateSiteAccess({env}),di
   app.get('/healthz',(req,res)=>res.status(204).end());
   app.get('/login',(req,res)=>{try{access.session(req.headers.cookie);return res.redirect(303,'/');}catch{}
     res.set('Content-Security-Policy',strictCsp);
-    res.status(access.enabled?200:503).type('html').send(access.deviceEnabled&&!access.passwordEnabled?deviceHtml():loginHtml(access.enabled));});
+    const enrollment=access.canPair();
+    res.status(access.enabled?200:503).type('html').send(access.deviceEnabled&&!access.passwordEnabled?
+      deviceHtml(enrollment,{login:true}):loginHtml(access.enabled,enrollment?connectLink:''));});
   app.get('/connect',(req,res)=>{
     if(!access.deviceEnabled||Object.keys(req.query).length)return res.status(404).end();
     res.set('Content-Security-Policy',strictCsp);
@@ -124,7 +126,7 @@ function installPrivateSite(app,{env={},access=createPrivateSiteAccess({env}),di
       {write:!['GET','HEAD'].includes(req.method)});
     next();
   }catch(e){if(!/^\/api(?:\/|$)/i.test(req.path)&&e.status===401)return res.redirect(303,'/login');deny(res,e);}});
-  app.get('/api/site-access/session',(req,res)=>res.json({expiresAt:new Date(req.siteSession.expiresAt).toISOString(),csrfToken:req.siteSession.csrfToken,...(req.siteSession.registered?{registered:true}:{})}));
+  app.get('/api/site-access/session',(req,res)=>res.json({expiresAt:new Date(req.siteSession.expiresAt).toISOString(),csrfToken:req.siteSession.csrfToken,...(req.siteSession.registered?{registered:true}:access.canPair()?{enrollmentAvailable:true}:{})}));
   app.post('/api/site-access/logout',(req,res)=>{try{access.logout(req.headers.cookie,req.headers['x-site-csrf'],req.headers.origin);
     res.set('Set-Cookie',access.clearCookie());res.set('Clear-Site-Data','"cache", "storage"');res.status(204).end();}catch(e){deny(res,e);}});
   const staticFiles=express.static(dist,{index:false,maxAge:0,etag:false,lastModified:false,setHeaders:res=>res.setHeader('Cache-Control','no-store')});
