@@ -477,7 +477,7 @@ recentLow20:
     if(!/^[A-Za-z0-9-]{1,80}$/.test(runId))throw Error('실행 번호가 올바르지 않습니다.');
     const response=await fetch(this.baseUrl+'/stock/recommendation-runs/'+encodeURIComponent(runId));
     const body=await response.json().catch(()=>({}));
-    if(!response.ok)throw Error(body.message||'진행 상태를 읽지 못했습니다.');
+    if(!response.ok)throw Object.assign(Error(body.message||'진행 상태를 읽지 못했습니다.'),{status:response.status});
     return body;
   }
 

@@ -11,7 +11,7 @@ function loader(react=React,window={sessionStorage:{getItem:()=>null}}){
     if(cache.has(file))return cache.get(file);
     const module={exports:{}};cache.set(file,module.exports);
     vm.runInNewContext(transformSync(fs.readFileSync(file,'utf8'),{loader:file.endsWith('.jsx')?'jsx':'js',format:'cjs'}).code,
-      {module,exports:module.exports,Intl,Date,URL,Set,Number,window,require:name=>{
+      {module,exports:module.exports,Intl,Date,URL,Set,Number,window,setTimeout,clearTimeout,require:name=>{
         if(name==='react')return react;if(name.endsWith('.css'))return {};
         if(!name.startsWith('./'))throw Error('TEST_ONLY_UNEXPECTED_DEPENDENCY');
         return load(path.resolve(path.dirname(file),name));
@@ -188,6 +188,37 @@ test('TEST_ONLY production manual mode does not load old results or a remembered
   const result=renderToStaticMarkup(entry());assert.match(result,/조회 대상 <strong>500/);assert.match(result,/TEST_ONLY 합성 후보/);
   assert.doesNotMatch(result,/TEST_ONLY_BACKGROUND_ONLY/);
   states[0]={...incoming,status:'FAILED'};assert.doesNotMatch(renderToStaticMarkup(entry()),/expanded-counts|TEST_ONLY 합성 후보/);
+});
+
+test('TEST_ONLY restoring a manual run after app reopen does not POST or read old history',async()=>{
+  const values=new Map(),states=[],effects=[],refs=[];
+  const key='kstock.activeManualExpandedRun.v1',runId='TEST-ONLY-BACKGROUND-RUN';
+  const handlers=new Map(),requests=[];
+  let si=0,ri=0,doc={visibilityState:'visible',addEventListener:(k,v)=>handlers.set(k,v),removeEventListener:k=>handlers.delete(k)};
+  const react={...React,useState:initial=>{const i=si++;if(!(i in states))states[i]=initial;return [states[i],x=>{states[i]=x;}];},
+    useEffect:fn=>effects.push(fn),useRef:()=>refs[ri++]??(refs[ri-1]={current:0}),useCallback:fn=>fn};
+  const w={document:doc,localStorage:{getItem:k=>values.get(k)??null,setItem:(k,v)=>values.set(k,v),removeItem:k=>values.delete(k)}};
+  values.set(key,JSON.stringify({id:runId,savedAt:Date.now()}));
+  const fail=()=>assert.fail('TEST_ONLY_NO_NEW_RUN_OR_HISTORY');
+  let next={runId,status:'FAST_SCREENING',stats:{universeCount:500,fastCompleted:45}};
+  const service={getHistory:fail,getHistoryDetail:fail,startExpandedRun:fail,getExpandedRun:async id=>{requests.push(id);return next;}};
+  const App=loader(react,w)(require.resolve('../frontend/src/ExpandedRecommendation.jsx')).default;
+  const render=()=>{si=0;ri=0;effects.length=0;return renderToStaticMarkup(App({service,manualOnly:true}));};
+  render();effects[3](); // read the previously accepted id, not history
+  assert.match(render(),/이전 분석 상태|500종목 분석 요청/);
+  const cleanup=effects[4]();
+  try{
+    await new Promise(setImmediate);
+    assert.deepEqual(requests,[runId]);assert.match(render(),/1단계 처리 45 \/ 500/);
+    doc.visibilityState='hidden';await handlers.get('visibilitychange')();
+    assert.equal(requests.length,1);assert.ok(values.has(key));
+    next={runId,status:'COMPLETED',stats:{universeCount:500,finalCandidateCount:1},recommendations:[candidate()]};
+    doc.visibilityState='visible';await handlers.get('visibilitychange')();
+    assert.deepEqual(requests,[runId,runId]);assert.match(render(),/이번 실행 결과/);
+    effects[4]()();assert.equal(values.has(key),false);
+  }finally{cleanup();}
+  states.length=0;render();effects[3]();render();assert.equal(effects[4](),undefined);
+  assert.equal(requests.length,2);
 });
 
 function renderHome({run=null,saved=null}){

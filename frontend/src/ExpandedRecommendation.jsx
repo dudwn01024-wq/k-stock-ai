@@ -64,12 +64,30 @@ export function expandedRunFailureMessage(run){
   };
 }
 
+const manualRunKey='kstock.activeManualExpandedRun.v1';
+const manualRunLifetime=24*60*60*1000;
+function savedManualRun(){
+  try{
+    const value=JSON.parse(window.localStorage.getItem(manualRunKey));
+    const age=Date.now()-value?.savedAt;
+    return typeof value?.id==='string'&&/^[A-Za-z0-9-]{1,80}$/.test(value.id)&&age>=0&&age<=manualRunLifetime?value.id:null;
+  }catch{return null;}
+}
+function saveManualRun(id){
+  if(typeof id!=='string'||!/^[A-Za-z0-9-]{1,80}$/.test(id))return;
+  try{window.localStorage.setItem(manualRunKey,JSON.stringify({id,savedAt:Date.now()}));}catch{}
+}
+function clearManualRun(id){
+  try{if(savedManualRun()===id)window.localStorage.removeItem(manualRunKey);}catch{}
+}
+
 export default function ExpandedRecommendation({service,onHistory,onSelect,aiEnabled=false,supplyView,onSupplySource,manualOnly=false}){
   const [run,setRun]=useState(null);
   const [saved,setSaved]=useState(null);
   const [storage,setStorage]=useState(null);
   const [error,setError]=useState(null);
   const [starting,setStarting]=useState(false);
+  const [manualId,setManualId]=useState(null);
   const generation=useRef(0);
   const runId=run?.runId;
   useEffect(()=>{onSupplySource?.(runId&&run.status!=='FAILED'&&run.status!=='INTERRUPTED_UNKNOWN'?{mode:'expanded500',id:runId}:null);},[runId,run?.status,onSupplySource]);
@@ -94,7 +112,53 @@ export default function ExpandedRecommendation({service,onHistory,onSelect,aiEna
     return()=>{alive=false;generation.current++;};
   },[service,manualOnly]);
   useEffect(()=>{
-    if(!runId||terminal.has(run.status))return undefined;
+    if(manualOnly)setManualId(savedManualRun());
+  },[manualOnly]);
+  const manualDone=Boolean(run?.runId===manualId&&terminal.has(run?.status));
+  useEffect(()=>{
+    if(!manualOnly||!manualId)return;
+    let alive=true,busy=false,timer;
+    const visible=()=>window.document?.visibilityState!=='hidden';
+    const poll=async()=>{
+      clearTimeout(timer);
+      if(!alive||busy||!visible())return;
+      if(manualDone){clearManualRun(manualId);return;}
+      busy=true;
+      let delay=2000;
+      try{
+        const next=await service.getExpandedRun(manualId);
+        if(!alive)return;
+        if(next?.runId!==manualId)throw Error('RUN_ID_MISMATCH');
+        setRun(next);setError(null);
+        if(terminal.has(next.status))delay=null;
+      }catch(e){
+        if(!alive)return;
+        if(e?.status===404||e?.status===410){
+          clearManualRun(manualId);setManualId(null);setRun(null);
+          setError('서버에서 이 분석을 찾을 수 없어요. 저장 이력을 확인해 주세요. 새 분석을 자동으로 시작하지는 않아요.');
+          delay=null;
+        }else if(e?.status===401||e?.status===403){
+          setError('진행 상태를 보려면 다시 로그인해 주세요.');
+          delay=null;
+        }else{
+          setError('연결이 끊겼어요. 새 분석을 시작하지 않고 기존 요청 상태만 다시 확인해요.');
+          delay=5000;
+        }
+      }finally{
+        busy=false;
+        if(alive&&visible()&&delay!==null)timer=setTimeout(poll,delay);
+      }
+    };
+    window.document?.addEventListener('visibilitychange',poll);
+    window.addEventListener?.('online',poll);
+    void poll();
+    return()=>{alive=false;clearTimeout(timer);
+      window.document?.removeEventListener('visibilitychange',poll);
+      window.removeEventListener?.('online',poll);
+    };
+  },[manualOnly,manualId,manualDone,service]);
+  useEffect(()=>{
+    if(manualOnly||!runId||terminal.has(run.status))return undefined;
     const current=++generation.current;
     let timer;
     const poll=async()=>{
@@ -109,18 +173,19 @@ export default function ExpandedRecommendation({service,onHistory,onSelect,aiEna
     };
     timer=setTimeout(poll,2000);
     return()=>{generation.current++;clearTimeout(timer);};
-  },[runId,run?.status,service]);
+  },[runId,run?.status,service,manualOnly]);
   const start=useCallback(async()=>{
-    if(starting||run&&!terminal.has(run.status))return;
+    if(starting||manualOnly&&manualId&&!run||run&&!terminal.has(run.status))return;
     setStarting(true);setError(null);
-    if(manualOnly)setRun(null);
+    if(manualOnly){setManualId(null);setRun(null);}
     try{
       const next=await service.startExpandedRun();
-      if(!manualOnly)window.sessionStorage.setItem('expandedRecommendationRunId',next.runId);
+      if(manualOnly){saveManualRun(next.runId);setManualId(next.runId);}
+      else window.sessionStorage.setItem('expandedRecommendationRunId',next.runId);
       setRun(next);
     }catch(e){setError(e.message||'확장 분석을 시작하지 못했습니다.');}
     finally{setStarting(false);}
-  },[service,starting,run,manualOnly]);
+  },[service,starting,run,manualOnly,manualId]);
   const currentRun=run?.status==='COMPLETED'||run?.status==='PARTIAL'?run:null;
   const latestKis=!manualOnly&&['KIS_INTRADAY_ESTIMATE','KIS_DAILY_INVESTOR'].includes(supplyView?.provider)&&supplyView.status==='STORED'?supplyView:null;
   const display=manualOnly?currentRun:latestKis&&(!currentRun||Date.parse(latestKis.scanCompletedAt)>=Date.parse(currentRun.scanCompletedAt))?
@@ -137,13 +202,16 @@ export default function ExpandedRecommendation({service,onHistory,onSelect,aiEna
   return <section className="expanded-recommendation" aria-label="추천 후보">
     <div className="expanded-home-toolbar">
       <p className="expanded-risk-note">분석은 참고용이며, 주식 투자는 원금 손실 위험이 있습니다.</p>
-      <div className="expanded-home-actions"><button className="home-secondary expanded-start" onClick={start} disabled={starting||Boolean(run&&!terminal.has(run.status))}>500종목 분석 요청</button>{onHistory&&<button className="home-secondary" onClick={onHistory}>저장 이력 보기</button>}</div></div>
+      <div className="expanded-home-actions"><button className="home-secondary expanded-start" onClick={start} disabled={starting||Boolean(manualOnly&&manualId&&!run||run&&!terminal.has(run.status))}>500종목 분석 요청</button>{onHistory&&<button className="home-secondary" onClick={onHistory}>저장 이력 보기</button>}</div></div>
     <InvestmentNotice/>
     <p className="expanded-result-context"><strong>요청 완료시각과 자료 기준시각은 다릅니다.</strong> 가격·거래량·뉴스·수급은 항목별 원래 거래일과 관측시각을 사용합니다. 수급을 새로 반영해도 다른 자료가 오늘 자료로 바뀌지 않습니다.</p>
     {storage==='NOT_CONFIGURED'&&!latestKis&&<p className="home-warning">이력 저장 미설정 · 완료된 실행은 서버 재시작 후 보존되지 않습니다.</p>}
     {storage==='UNAVAILABLE'&&<p className="home-warning">저장 이력을 읽지 못했습니다. 새 분석을 자동 시작하지 않습니다.</p>}
     {error&&<p role="alert" className="home-warning">{error}</p>}
     {run?.reused===true&&<p className="home-notice" role="status">최근 분석 결과 재사용 · 외부 데이터 재조회 없음<br/>원래 분석 완료 {clock(run.scanCompletedAt)} · 재사용 기한 {clock(run.reuseUntil)}</p>}
+    {starting&&<p role="status" className="home-state">분석 요청을 보내는 중이에요. 접수될 때까지 잠시 기다려 주세요.</p>}
+    {manualOnly&&manualId&&!run&&!error&&<p role="status" className="home-state">이 기기에서 요청한 분석 상태를 확인 중이에요.</p>}
+    {manualOnly&&run&&!terminal.has(run.status)&&<p role="status" className="home-state">서버에 접수됐어요. 앱을 닫아도 서버가 켜져 있으면 분석은 계속되고, 다시 열면 이어서 볼 수 있어요.</p>}
     {run&&<div className="expanded-progress" role="status" aria-live="polite">
       <strong>실행 상태: {expandedRunStatusLabel(run)}</strong>
       <details className="expanded-run-details" open={run.status==='FAILED'||!terminal.has(run.status)}><summary>실행 상세</summary><div>
@@ -180,6 +248,6 @@ export default function ExpandedRecommendation({service,onHistory,onSelect,aiEna
         <p className="home-warning">1단계에서 정밀분석 대상이 아닌 종목은 정책상 탈락으로 판정하지 않았습니다. 자료 부족·조회 실패와 조건 미충족은 별도 상태입니다.</p>
       </details>
     </div>}
-    {!display&&!run&&<p className="home-state">{manualOnly?'500종목 분석 요청을 누르면 추천 결과가 여기에 표시됩니다.':'저장된 확장 분석이 없습니다. 새 분석은 버튼을 눌렀을 때만 시작합니다.'}</p>}
+    {!display&&!run&&!starting&&!(manualOnly&&manualId)&&<p className="home-state">{manualOnly?'500종목 분석 요청을 누르면 추천 결과가 여기에 표시됩니다.':'저장된 확장 분석이 없습니다. 새 분석은 버튼을 눌렀을 때만 시작합니다.'}</p>}
   </section>;
 }
