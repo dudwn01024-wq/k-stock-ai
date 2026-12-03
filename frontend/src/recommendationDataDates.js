@@ -15,8 +15,21 @@ function lookupTime(value){
   return {millis,date:[parts.year,parts.month,parts.day].join('-'),time:parts.hour+':'+parts.minute};
 }
 const source=metadata=>typeof metadata?.source==='string'&&metadata.source.trim()?metadata.source:'미확인';
+// The strategy used this saved KIS daily price already. It is not the separately fetched current quote.
+function closingEvidence(strategy){
+  const metadata=strategy?.dataMetadata?.price,assessment=strategy?.volumeAssessment;
+  const date=validDay(metadata?.sourceBusinessDate),received=lookupTime(metadata?.receivedAt);
+  const amount=strategy?.currentPrice;
+  if(strategy?.priceBasis!=='KIS_DAILY_CLOSE'||metadata?.source!=='KIS_DAILY_OHLCV'||!date||received?.date!==date||
+    received.time<'15:40'||typeof amount!=='number'||!Number.isFinite(amount)||amount<=0||
+    assessment?.partial!==false||!['COMPLETED_PASS','COMPLETED_FAIL'].includes(assessment.status)||
+    assessment.sourceBusinessDate!==date||assessment.observedAt!==metadata.receivedAt)return null;
+  return {metadata,amount};
+}
 export function recommendationDataDates(item={}){
-  const price=item?.dataMetadata?.price,volume=item?.strategy?.dataMetadata?.volume,supply=item?.strategy?.dataMetadata?.supply;
+  const close=closingEvidence(item?.strategy);
+  const price=close?.metadata??item?.dataMetadata?.price;
+  const volume=item?.strategy?.dataMetadata?.volume,supply=item?.strategy?.dataMetadata?.supply;
   const assessment=item?.strategy?.volumeAssessment;
   const priceDate=validDay(price?.sourceBusinessDate),supplyDate=validDay(supply?.sourceBusinessDate);
   // The policy's own date is also provenance for volume, never for quote or supply.
@@ -44,10 +57,12 @@ export function recommendationDataDates(item={}){
   }
   const providers=[...new Set(news.map(x=>source(x.dataMetadata)))];
   const mismatch=new Set(dates).size>1;
+  const hasMissingDates=dates.length<3;
   const basisLabel=mismatch?'서로 다른 거래일의 자료를 조합한 후보입니다. 오늘의 동일 시점 종합 판정이 아닙니다.':
-    dates.length<3?'거래일 미확인 자료가 포함되어 있습니다. 조회시각이 오늘이어도 오늘 기준 추천으로 확정할 수 없습니다.':
+    hasMissingDates?'거래일 미확인 자료가 포함되어 있습니다. 조회시각이 오늘이어도 오늘 기준 추천으로 확정할 수 없습니다.':
     `${dates[0]} 거래일의 관측 자료 기준입니다. 같은 거래일이어도 원천 시각·최신성은 별도 확인이 필요합니다.`;
-  return {mismatch,basisLabel,rows:[row('price','가격',price,priceDate),
+  return {mismatch,hasMissingDates,basisLabel,closeAmount:close?.amount??null,
+    rows:[row('price','가격',price,priceDate,close?'일봉 종가':'기준'),
     row('volume','거래량',volume,volumeDate,volumeSuffix),row('supply','수급',supply,supplyDate),
     {key:'news',label:'뉴스',value:newsValue,source:providers.join(' · ')||'미확인',lookup:null}]};
 }

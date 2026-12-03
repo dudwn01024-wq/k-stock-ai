@@ -2,7 +2,9 @@
 const fs=require('node:fs'),path=require('node:path'),{randomUUID}=require('node:crypto');
 const {kst}=require('./kisIntradaySupplyPolicy');
 const {createAfterCloseDaily}=require('./kisAfterCloseDaily');
-const {phaseAt,validDay}=require('./kisAfterClosePolicy');
+const {POLICY,phaseAt,validDay}=require('./kisAfterClosePolicy');
+const {DAILY_VOLUME_COMPLETE_KST_MINUTE}=require('./recommendationVolumePolicy');
+const MANUAL_START_MINUTE=POLICY.windows.at(-1).end;
 const {validDailySnapshot}=require('./kisDailyInvestor');
 const MAX=20, BYTES=256*1024, SCOPE='favorites-v1';
 const symbolOK=x=>typeof x==='string'&&/^\d{6}$/.test(x);
@@ -10,12 +12,16 @@ const timeOK=x=>typeof x==='string'&&Number.isFinite(Date.parse(x));
 const text=(x,n)=>typeof x==='string'?x.trim().slice(0,n):'';
 const urlOK=x=>{try{const u=new URL(x);return u.protocol==='https:'&&!u.username&&!u.password&&u.href.length<=700?u.href:null;}catch{return null;}};
 function article(x){return {title:text(x?.title,200),publisher:text(x?.publisher,80),date:text(x?.date,60),url:urlOK(x?.url)};}
+function validMarket(m,{prior=false}={}){
+  const received=kst(m?.receivedAt);
+  return validDay(m?.date)&&timeOK(m.receivedAt)&&(prior?received?.date>m.date:received?.date===m.date)&&
+    Number.isFinite(m.close)&&m.close>0&&Number.isSafeInteger(m.volume)&&m.volume>=0;
+}
 function validState(s){
   return s?.version===1&&(s.budget===null||validDay(s.budget?.date)&&Array.isArray(s.budget.symbols)&&s.budget.symbols.length<=MAX&&s.budget.symbols.every(symbolOK)&&new Set(s.budget.symbols).size===s.budget.symbols.length)&&Array.isArray(s.items)&&s.items.length<=MAX&&new Set(s.items.map(x=>x?.symbol)).size===s.items.length&&s.items.every(x=>
     symbolOK(x?.symbol)&&typeof x.name==='string'&&x.name.length<=70&&timeOK(x.addedAt)&&
     (x.dailyAttempt===null||validDay(x.dailyAttempt))&&
-    (x.market===null||(validDay(x.market.date)&&timeOK(x.market.receivedAt)&&kst(x.market.receivedAt)?.date===x.market.date&&
-      Number.isFinite(x.market.close)&&x.market.close>0&&Number.isSafeInteger(x.market.volume)&&x.market.volume>=0))&&
+    (x.market===null||validMarket(x.market))&&(x.referenceMarket==null||validMarket(x.referenceMarket,{prior:true}))&&
     (x.supply===null||(x.supply.symbol===x.symbol&&validDailySnapshot(x.supply)&&x.supply.status==='READY'))&&
     (x.news===null||(validDay(x.news.date)&&timeOK(x.news.receivedAt)&&kst(x.news.receivedAt)?.date===x.news.date&&
       Array.isArray(x.news.articles)&&x.news.articles.length<=5&&x.news.articles.every(a=>JSON.stringify(a)===JSON.stringify(article(a))))));
@@ -80,6 +86,50 @@ function createFavoriteRefresh({enabled=false,startDate,quota,store,makeAdapter,
       if(entry&&input.sourceAnalysisId===SCOPE&&validDailySnapshot(snapshot)&&Date.parse(snapshot.observedAt)<=now()&&snapshot.status==='READY'&&Date.parse(snapshot.observedAt)>=Date.parse(entry.addedAt))
         store.patch(entry.symbol,entry.addedAt,{supply:snapshot});
     }});
+  const sameItem=(entry,date)=>store.ready()&&canRun()&&registered(entry.symbol)?.addedAt===entry.addedAt&&kst(now())?.date===date;
+  const withinQuota=(limit=quota.status())=>limit.ready&&limit.rollbackProtection==='VERIFIED_V3_ANCHOR'&&
+    limit.queriesReservedToday<610&&limit.httpReservedToday+2<=1220&&!limit.leaseActive;
+  async function collect(entry,clock,still,{allowOlder=false}={}){
+    const fresh=registered(entry.symbol);
+    if(!fresh||!still())return;
+    if(!allowOlder||fresh.market?.date!==clock.date){
+      try{
+        const m=await readMarket(entry.symbol),b=m?.rows?.[0],receivedAt=m?.receivedAt,stamp=kst(receivedAt);
+        const dateOK=validDay(b?.date)&&(b.date===clock.date&&stamp?.minute>=DAILY_VOLUME_COMPLETE_KST_MINUTE
+          ||allowOlder&&b.date<clock.date);
+        if(still()&&m?.available===true&&m.symbol===entry.symbol&&m.requestMarket==='J'&&m.requestPeriod==='D'&&m.requestAdjustment==='0'&&
+          dateOK&&stamp?.date===clock.date&&Date.parse(receivedAt)<=now()&&Number.isFinite(b.close)&&b.close>0&&Number.isSafeInteger(b.volume)&&b.volume>=0&&
+          (!fresh.market||b.date>=fresh.market.date)&&(!fresh.referenceMarket||b.date>=fresh.referenceMarket.date)){
+          const key=b.date===clock.date?'market':'referenceMarket';
+          store.patch(entry.symbol,entry.addedAt,{[key]:{date:b.date,receivedAt,close:b.close,volume:b.volume}});
+        }
+      }catch{}
+    }
+    if(!still()||(allowOlder&&fresh.news?.date===clock.date))return;
+    try{
+      const n=await readNews(entry.symbol);
+      if(still()&&Array.isArray(n))store.patch(entry.symbol,entry.addedAt,{news:{date:clock.date,receivedAt:new Date(now()).toISOString(),
+        articles:n.map(article).filter(x=>x.title).slice(0,5)}});
+    }catch{}
+  }
+  const manualTime=clock=>Boolean(clock&&clock.minute>=MANUAL_START_MINUTE);
+  async function loadNow(symbol){
+    if(!symbolOK(symbol)||!registered(symbol))return 'FAVORITE_NOT_REGISTERED';
+    const clock=kst(now());
+    if(!manualTime(clock))return 'FAVORITE_WAIT_FOR_SCHEDULE';
+    if(busy||!store.ready()||!canRun()||!withinQuota())return 'FAVORITE_REFRESH_BUSY';
+    const item=registered(symbol);
+    if(item.market?.date===clock.date&&item.news?.date===clock.date)return 'ALREADY_CURRENT';
+    if(!store.canReserve(symbol,clock.date))return 'FAVORITE_ALREADY_ATTEMPTED';
+    busy=true;
+    try{
+      if(!store.reserve(symbol,item.addedAt,clock.date))return 'FAVORITE_ALREADY_ATTEMPTED';
+      await collect(item,clock,()=>sameItem(item,clock.date)&&manualTime(kst(now())),{allowOlder:true});
+      const saved=registered(symbol);
+      return saved&&(saved.market?.receivedAt!==item.market?.receivedAt||saved.referenceMarket?.receivedAt!==item.referenceMarket?.receivedAt||
+        saved.news?.receivedAt!==item.news?.receivedAt)?'LOADED':'NO_NEW_DATA';
+    }finally{busy=false;}
+  }
   async function tick(){
     const clock=kst(now()),phase=phaseAt(clock);
     if(busy||!enabled||!canRun()||!store.ready()||!phase||!validDay(startDate)||clock.date<startDate||calendarState()!=='STANDARD_OPEN')return;
@@ -96,24 +146,12 @@ function createFavoriteRefresh({enabled=false,startDate,quota,store,makeAdapter,
       const next=store.items().find(x=>x.dailyAttempt!==clock.date&&store.canReserve(x.symbol,clock.date));
       if(!next)return;
       if(!store.reserve(next.symbol,next.addedAt,clock.date))return; // persist the attempt before external I/O
-      const still=()=>store.ready()&&canRun()&&registered(next.symbol)?.addedAt===next.addedAt&&phaseAt(kst(now()))?.pass===0&&kst(now())?.date===clock.date;
-      if(!still())return;
-      try{
-        const m=await readMarket(next.symbol),b=m?.rows?.[0],receivedAt=m?.receivedAt,stamp=kst(receivedAt);
-        if(still()&&m?.available===true&&m.symbol===next.symbol&&m.requestMarket==='J'&&m.requestPeriod==='D'&&m.requestAdjustment==='0'&&
-          b?.date===clock.date&&stamp?.date===clock.date&&stamp.minute>=940&&Date.parse(receivedAt)<=now()&&Number.isFinite(b.close)&&b.close>0&&Number.isSafeInteger(b.volume)&&b.volume>=0)
-          store.patch(next.symbol,next.addedAt,{market:{date:b.date,receivedAt,close:b.close,volume:b.volume}});
-      }catch{}
-      if(!still())return;
-      try{const n=await readNews(next.symbol);
-        if(still()&&Array.isArray(n))store.patch(next.symbol,next.addedAt,{news:{date:clock.date,receivedAt:new Date(now()).toISOString(),
-          articles:n.map(article).filter(x=>x.title).slice(0,5)}});
-      }catch{}
+      await collect(next,clock,()=>sameItem(next,clock.date)&&phaseAt(kst(now()))?.pass===0);
     }finally{busy=false;}
   }
   const view=()=>{
     const {ready,reason,serverDate}=daily.readiness();
-    return {enabled,ready,date:serverDate,reason};
+    return {enabled,ready,date:serverDate,reason,manualAvailable:manualTime(kst(now())),startDate:validDay(startDate)?startDate:null};
   };
   function summary(){
     const status=view(), items=store.items();
@@ -123,12 +161,23 @@ function createFavoriteRefresh({enabled=false,startDate,quota,store,makeAdapter,
       supply:items.filter(x=>x.supply?.sourceTradeDate===status.date).length,
       news:items.filter(x=>x.news?.date===status.date).length};
   }
-  return {tick,view,summary};
+  return {tick,view,summary,loadNow};
 }
 function registerFavoriteRoutes(app,{store,refresh}){
-  const result=()=>({items:store.items(),max:MAX,refresh:refresh.view()});
+  const result=()=>({items:store.items().map(({referenceMarket,...item})=>({...item,
+    market:referenceMarket&&(!item.market||item.market.date<referenceMarket.date)?referenceMarket:item.market})),max:MAX,refresh:refresh.view()});
   const unavailable=res=>res.status(503).json({error:'FAVORITE_STORAGE_UNAVAILABLE'});
   app.get('/api/stock/favorites',(_req,res)=>store.ready()?res.json(result()):unavailable(res));
+  app.post('/api/stock/favorites/:symbol/load',async(req,res)=>{
+    if(!store.ready())return unavailable(res);
+    if(Object.keys(req.query??{}).length||Object.keys(req.body??{}).length)return res.status(400).json({error:'FAVORITE_INPUT_INVALID'});
+    try{
+      const outcome=await refresh.loadNow(req.params.symbol);
+      if(outcome==='FAVORITE_NOT_REGISTERED')return res.status(404).json({error:outcome});
+      if(outcome.startsWith('FAVORITE_'))return res.status(409).json({error:outcome});
+      return res.json({...result(),outcome});
+    }catch{return unavailable(res);}
+  });
   app.put('/api/stock/favorites/:symbol',(req,res)=>{
     if(!store.ready())return unavailable(res);
     if(!req.body||typeof req.body!=='object'||Array.isArray(req.body)||Object.keys(req.body).some(k=>k!=='name'&&k!=='enabled')||

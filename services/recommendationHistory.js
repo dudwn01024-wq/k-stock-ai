@@ -36,7 +36,9 @@ function candidate(x,{expanded=false}={}){return {
   ...(expanded&&Object.hasOwn(x,'pendingConditions')?{pendingConditions:words(x.pendingConditions)}:{}),
   passedConditions:words(x.passedConditions),failedConditions:words(x.failedConditions),unknownConditions:words(x.unknownConditions),dataMetadata:metadata(x.dataMetadata),
   strategy:{...pick(x.strategy,['decisionRole','ma5','ma20','recentHigh20','recentLow20','nearestSupport','nearestResistance','currentVolume','averageVolume20','volumeRatio','foreignerNet','institutionNet','netSupplyTotal','trendPassed','volumePassed','supplyPassed','signal','tradeSignal','entryPrice','takeProfitPrice','stopLossPrice']),dataMetadata:metadata(x.strategy?.dataMetadata),
-    ...(expanded&&Object.hasOwn(x.strategy??{},'volumeAssessment')?{volumeAssessment:volumeAssessment(x.strategy.volumeAssessment)}:{})},
+    ...(expanded&&Object.hasOwn(x.strategy??{},'volumeAssessment')?{volumeAssessment:volumeAssessment(x.strategy.volumeAssessment)}:{}),
+    ...(expanded&&x.strategy?.priceBasis==='KIS_DAILY_CLOSE'&&typeof x.strategy.currentPrice==='number'&&
+      Number.isFinite(x.strategy.currentPrice)&&x.strategy.currentPrice>0?{priceBasis:'KIS_DAILY_CLOSE',currentPrice:x.strategy.currentPrice}:{})},
   riskReward:pick(x.riskReward,['available','reason','classification','currentUpsideAmount','currentUpsidePercent','currentDownsideAmount','currentDownsidePercent','currentRiskRewardRatio','entryRewardAmount','entryRewardPercent','entryRiskAmount','entryRiskPercent','entryRiskRewardRatio','rewardGreaterThanRisk','currentPriceBelowTarget']),
   newsAssessment:{...pick(x.newsAssessment,['newsPassed','newsCount','positiveCount','negativeCount','neutralCount','sentiment','reason']),positiveHeadlines:words(x.newsAssessment?.positiveHeadlines),negativeHeadlines:words(x.newsAssessment?.negativeHeadlines)},
   news:Array.isArray(x.news)?x.news.slice(0,10).map(news):[]

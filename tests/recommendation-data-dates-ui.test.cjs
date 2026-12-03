@@ -31,6 +31,50 @@ const value=(item,key)=>rows(item).find(x=>x.key===key).value;
 const render=item=>renderToStaticMarkup(React.createElement(Card,{item,screening:true}));
 const block=html=>html.match(/<section class="expanded-data-dates"[\s\S]*?<\/section>/)?.[0];
 
+function afterCloseCandidate(){
+  const item=candidate(),date='2026-10-08',observedAt='2026-10-08T15:40:00+09:00';
+  item.currentPrice=999;
+  item.dataMetadata.price={source:'KIS_CURRENT_QUOTE',sourceBusinessDate:null,receivedAt:'2026-10-08T18:31:00+09:00'};
+  item.strategy.currentPrice=123;
+  item.strategy.priceBasis='KIS_DAILY_CLOSE';
+  item.strategy.dataMetadata.price={source:'KIS_DAILY_OHLCV',sourceBusinessDate:date,receivedAt:observedAt};
+  item.strategy.dataMetadata.volume={...item.strategy.dataMetadata.price};
+  item.strategy.dataMetadata.supply.sourceBusinessDate=date;
+  item.strategy.volumeAssessment={status:'COMPLETED_PASS',partial:false,sourceBusinessDate:date,observedAt};
+  return item;
+}
+test('TEST_ONLY post-close display uses the saved KIS daily close and its own date and receipt, not the current quote',()=>{
+  const item=afterCloseCandidate(),before=JSON.stringify(item),data=recommendationDataDates(item);
+  assert.equal(data.closeAmount,123);assert.equal(data.hasMissingDates,false);assert.equal(data.mismatch,false);
+  assert.equal(data.rows[0].value,'10/08 일봉 종가');
+  assert.equal(data.rows[0].lookup,'조회 10/08 15:40');assert.equal(data.rows[0].source,'KIS_DAILY_OHLCV');
+  assert.ok(render(item).includes('10/08 일봉 종가 · 123원'));assert.doesNotMatch(render(item),/거래일 미확인 자료가 포함/);
+  assert.equal(JSON.stringify(item),before);
+});
+test('TEST_ONLY undated quotes remain unconfirmed before cutoff or with stale or inconsistent daily evidence',()=>{
+  for(const invalidate of [
+    x=>{x.strategy.volumeAssessment.observedAt=x.strategy.dataMetadata.price.receivedAt='2026-10-08T15:39:59+09:00';},
+    x=>{x.strategy.volumeAssessment.sourceBusinessDate=x.strategy.dataMetadata.price.sourceBusinessDate='2026-10-07';},
+    x=>{x.strategy.volumeAssessment.partial=true;},
+    x=>{x.strategy.volumeAssessment.observedAt='2026-10-08T15:41:00+09:00';},
+    x=>{x.strategy.dataMetadata.price.source='OTHER_PROVIDER';},
+    x=>{x.strategy.dataMetadata.price.sourceBusinessDate=null;},
+    x=>{x.strategy.currentPrice=null;},
+  ]){
+    const item=afterCloseCandidate();invalidate(item);assert.equal(value(item,'price'),'기준일 미확인');
+    assert.equal(recommendationDataDates(item).closeAmount,null);
+  }
+});
+test('TEST_ONLY the three marked sections start closed; recommendation score and conditions stay visible',()=>{
+  const item=afterCloseCandidate();item.supplyAssessment={source:'KIS_DAILY_INVESTOR',sourceTradeDate:'2026-10-08'};
+  const html=render(item);
+  for(const title of ['손익비 더보기','수급 더보기','데이터 기준 더보기'])
+    assert.ok(html.includes('<details class="expanded-card-evidence expanded-card-more"><summary>'+title+'</summary>'),title);
+  assert.doesNotMatch(html,/<details[^>]+open(?:=| )/);
+  assert.ok(html.includes('분석 조건 점수 4 / 4'));assert.match(html,/aria-label="분석 조건"/);
+  assert.match(html,/손익비 참고 상태/);assert.match(html,/KIS 장후 일별 수급/);assert.match(html,/데이터 기준.*일봉 종가/);
+});
+
 test('TEST_ONLY case A shows each actual condition date and KST news lookup; known disagreement warns',()=>{
   const item=candidate(),html=render(item),dates=block(html);assert.ok(dates);
   assert.equal(value(item,'price'),'10/08 기준');assert.equal(value(item,'volume'),'10/08 장중');
@@ -114,5 +158,5 @@ test('TEST_ONLY frozen saved inputs retain scores/grades/conditions/news and onl
   for(const label of ['추세','거래량','수급','뉴스','장중 확인 중','TEST_ONLY 저장 기사','상세 근거 보기'])assert.ok(html.includes(label));
   assert.doesNotMatch(html,/분석 당시 조회가|전략 참고 진입가|전략 참고 목표가|전략 참고 손절가/);
   const helper=fs.readFileSync(require.resolve('../frontend/src/recommendationDataDates.js'),'utf8');
-  assert.doesNotMatch(helper,/fetch\(|localStorage|sessionStorage|Date\.now|service\.|currentPrice|score|grade|newsPassed|supplyPassed/);
+  assert.doesNotMatch(helper,/fetch\(|localStorage|sessionStorage|Date\.now|service\.|score|grade|newsPassed|supplyPassed/);
 });

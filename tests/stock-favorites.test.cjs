@@ -17,11 +17,11 @@ function fixture(t,opts={}){
       if(!authorize(symbol,input))throw Error('TEST_ONLY_SCOPE_REJECTED');
       const ticket=quota.reserveDailyClose({...input,symbol});calls.push(['supply',symbol]);
       quota.beforeHttp(ticket,'data');quota.finish(ticket);
-      return normalizeDailyInvestor({rt_cd:'0',output:[{stck_bsop_date:'20261203',frgn_ntby_qty:'-20',orgn_ntby_qty:'0'}]},
-        {symbol,targetDate:DAY,observedAt:new Date(now).toISOString()});
+      return normalizeDailyInvestor({rt_cd:'0',output:[{stck_bsop_date:input.targetDate.replaceAll('-',''),frgn_ntby_qty:'-20',orgn_ntby_qty:'0'}]},
+        {symbol,targetDate:input.targetDate,observedAt:new Date(now).toISOString()});
     }}),
     readMarket:async symbol=>{calls.push(['market',symbol]);return {symbol,available:true,requestMarket:'J',requestPeriod:'D',requestAdjustment:'0',
-      receivedAt:new Date(now).toISOString(),rows:[{date:opts.marketDate??DAY,close:1000,volume:0}]};},
+      receivedAt:new Date(now).toISOString(),rows:[{date:opts.marketDate??new Date(now+9*3600000).toISOString().slice(0,10),close:1000,volume:0}]};},
     readNews:async symbol=>{calls.push(['news',symbol]);if(opts.newsFailure)throw Error('TEST_ONLY');return [{title:'TEST_ONLY',publisher:'TEST_ONLY',url:'javascript:alert(1)'}];},
     ...opts.override});
   return {store,build,open,quota,directory,calls,setClock:t=>{now=Date.parse(t);},advance:ms=>{now+=ms;}};
@@ -59,6 +59,31 @@ test('TEST_ONLY remove and re-add cannot exceed durable daily data-attempt limit
   const reopened=f.open();reopened.set('005930','',true);assert.equal(reopened.reserve('005930',reopened.items()[0].addedAt,DAY),false);
   assert.throws(()=>reopened.set('0067AZ','',true),{message:'FAVORITE_INPUT_INVALID'});
 });
+test('TEST_ONLY manual load waits for the scheduled window and shares its durable cap without supply calls',async t=>{
+  const f=fixture(t,{marketDate:'2026-12-02'}),r=f.build(f.store);
+  f.store.set('005930','TEST_ONLY',true);
+  assert.equal(await r.loadNow('000660'),'FAVORITE_NOT_REGISTERED');
+  assert.equal(await r.loadNow('005930'),'FAVORITE_WAIT_FOR_SCHEDULE');
+  assert.deepEqual(f.calls,[]);
+  f.setClock(DAY+'T17:30:00+09:00');
+  assert.equal(await r.loadNow('005930'),'LOADED');
+  assert.deepEqual(f.calls,[['market','005930'],['news','005930']]);
+  const stored=f.open(),row=stored.items()[0];
+  assert.equal(row.market,null);assert.equal(row.referenceMarket.date,'2026-12-02');
+  assert.equal(row.news.date,DAY);assert.equal(row.supply,null);
+  stored.set('005930','',false);stored.set('005930','TEST_ONLY',true);
+  assert.equal(await f.build(stored).loadNow('005930'),'FAVORITE_ALREADY_ATTEMPTED');
+  assert.equal(f.calls.length,2);
+});
+test('TEST_ONLY later scheduled reading still refreshes the next session and removes no old data',async t=>{
+  const f=fixture(t),r=f.build(f.store);
+  f.store.set('005930','',true);
+  f.setClock(DAY+'T17:35:00+09:00');assert.equal(await r.loadNow('005930'),'LOADED');
+  assert.equal(f.store.items()[0].market.date,DAY);
+  assert.equal(await r.loadNow('005930'),'ALREADY_CURRENT');
+  f.setClock('2026-12-04T16:10:00+09:00');await r.tick();
+  assert.deepEqual(f.calls.slice(2),[['supply','005930'],['market','005930'],['news','005930']]);assert.equal(f.store.items()[0].market.date,'2026-12-04');
+});
 test('TEST_ONLY favorites API uses existing private login and CSRF; reading it never refreshes external data',async t=>{
   const express=require('express'),{createPrivateSiteAccess,installPrivateSite}=require('../services/privateSiteAccess');
   const f=fixture(t),app=express(),origin='https://private.example.test';
@@ -76,6 +101,14 @@ test('TEST_ONLY favorites API uses existing private login and CSRF; reading it n
   assert.equal((await put('005930',{enabled:true,unauthorized:1})).status,400);
   assert.equal((await put('005930',{enabled:true,name:'TEST_ONLY'})).status,200);
   assert.deepEqual((await (await fetch(base,{headers})).json()).items.map(x=>x.symbol),['005930']);
+  const url=base+'/005930/load';
+  assert.equal((await fetch(url,{method:'POST'})).status,401);
+  assert.equal((await fetch(url,{method:'POST',headers:{cookie,origin}})).status,403);
+  assert.equal((await fetch(url,{method:'POST',headers})).status,409);assert.deepEqual(f.calls,[]);
+  f.setClock(DAY+'T17:45:00+09:00');
+  const loaded=await fetch(url,{method:'POST',headers});assert.equal(loaded.status,200);
+  assert.equal((await loaded.json()).items[0].market.close,1000);
   assert.equal((await put('005930',{enabled:false})).status,200);
-  assert.deepEqual((await (await fetch(base,{headers})).json()).items,[]);assert.deepEqual(f.calls,[]);
+  assert.deepEqual((await (await fetch(base,{headers})).json()).items,[]);
+  assert.deepEqual(f.calls,[['market','005930'],['news','005930']]);
 });

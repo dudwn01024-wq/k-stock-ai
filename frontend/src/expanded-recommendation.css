@@ -61,6 +61,9 @@
 .expanded-result-notes{margin-top:1rem;font-size:.85rem;line-height:1.65}.expanded-result-notes p{margin-top:.5rem}
 @media(max-width:600px){.expanded-home-toolbar{gap:.7rem}.expanded-home-toolbar .expanded-home-actions{width:100%;display:grid;grid-template-columns:minmax(0,1fr)}.expanded-recommendation .home-secondary{padding:.7rem .5rem;font-size:.85rem}.expanded-recommendation .expanded-counts{gap:.6rem;margin-bottom:.8rem}.expanded-recommendation .expanded-candidates{gap:.8rem}.expanded-recommendation .expanded-candidates>li{padding:1rem}.expanded-risk-note{font-size:.78rem}}
 
+/* Secondary evidence is closed on first load; the card's main conditions remain visible. */
+.expanded-card-more summary{min-height:2.75rem;align-content:center}
+.expanded-card-more .expanded-data-dates{border-top:0;padding-top:.15rem}
 /* Stored per-condition provenance; no single source represents all inputs. */
 .expanded-data-dates{min-width:0;border-top:1px solid var(--ui-border);padding-top:.55rem;color:var(--ui-muted);font-size:.8rem;line-height:1.5}
 .expanded-data-dates h4{margin:0 0 .35rem;font-size:.8rem;font-weight:600;color:var(--ui-text)}

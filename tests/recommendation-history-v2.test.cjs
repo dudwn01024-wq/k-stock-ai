@@ -62,6 +62,22 @@ test('500 synthetic symbols use separate immutable V2 files within the 1 MiB per
   assert.equal(sizes.reduce((a,b)=>a+b,0),Buffer.byteLength(files.map(file=>fs.readFileSync(file,'utf8')).join('')));
 });
 
+test('V2 retains original KIS strategy close separately from the undated quote',t=>{
+  const {root,store}=fixture(t),run=expanded('synthetic-500-price');
+  const item=run.deepResults[0],date='2026-10-02',receivedAt='2026-10-02T07:00:00.000Z';
+  const metadata={source:'KIS_DAILY_OHLCV',sourceBusinessDate:date,receivedAt};
+  item.currentPrice=999;
+  item.dataMetadata={price:{source:'KIS_CURRENT_QUOTE',sourceBusinessDate:null,receivedAt}};
+  Object.assign(item.strategy,{priceBasis:'KIS_DAILY_CLOSE',currentPrice:100,dataMetadata:{price:metadata},
+    volumeAssessment:{status:'COMPLETED_PASS',partial:false,sourceBusinessDate:date,observedAt:receivedAt}});
+  store.saveExpanded(run);
+  const saved=createRecommendationHistory({root,testOnly:true}).detail(run.scanId).all[0];
+  assert.equal(saved.currentPrice,999);assert.equal(saved.dataMetadata.price.sourceBusinessDate,null);
+  assert.equal(saved.strategy.currentPrice,100);assert.equal(saved.strategy.priceBasis,'KIS_DAILY_CLOSE');
+  for(const [key,value] of Object.entries(metadata))assert.equal(saved.strategy.dataMetadata.price[key],value);
+  assert.equal(saved.strategy.volumeAssessment.observedAt,receivedAt);
+});
+
 test('V1 and V2 coexist in one store, share 100-run capacity, and do not silently compare unlike schemas',t=>{
   const {root,store}=fixture(t),old=legacy();
   store.saveCandidate(old.result,old.context);store.saveExpanded(expanded());

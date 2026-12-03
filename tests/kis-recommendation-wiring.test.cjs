@@ -82,6 +82,6 @@ test('TEST_ONLY server active recommendation paths are KIS-only and deep review 
   const strategy=source.slice(source.indexOf('const calculateStrategy ='),source.indexOf('const calculateRiskReward ='));
   assert.match(strategy,/readKisScreeningSnapshot\(symbol,\{fetchDaily:fetchKisDailyOHLCV\}\)/);
   assert.doesNotMatch(strategy,/m\.stock\.naver\.com|recommendationFetch|closePrice/);
-  assert.match(source,/currentFastScreen=createKisRecommendationFastScreen\(\{fetchDaily:fetchKisDailyOHLCV\}\)/);
+  assert.match(source,/currentFastScreen=createKisRecommendationFastScreen\(\{fetchDaily:fetchKisDailyOHLCV,reuse:screeningSnapshotReuse\}\)/);
   assert.match(source,/dailySnapshot:currentFastScreen\.snapshot\(stock.symbol\)/);
 });
