@@ -1,19 +1,31 @@
 'use strict';
 // One-owner access only. No provider, account, order, or credential-generation API.
 const crypto=require('node:crypto'),path=require('node:path');
+const {renderDeviceRegistry,DEVICE_TTL_MS,INVITE_MAX_MS,hash,hashOK,inviteOK}=require('./siteDeviceRegistry');
 const COOKIE='__Host-kstock-site',TTL_MS=60*60*1000,WINDOW_MS=15*60*1000,MAX_FAILURES=5,MAX_SESSIONS=50;
 const issue=(code,status)=>Object.assign(Error(code),{code,status});
 const equal=(a,b)=>{if(typeof a!=='string'||typeof b!=='string')return false;
   const x=crypto.createHash('sha256').update(a).digest(),y=crypto.createHash('sha256').update(b).digest();return crypto.timingSafeEqual(x,y);};
-function createPrivateSiteAccess({env={},now=Date.now,random=()=>crypto.randomBytes(24),testOnly=false}={}){
+function createPrivateSiteAccess({env={},now=Date.now,random=()=>crypto.randomBytes(24),testOnly=false,deviceRegistry=undefined}={}){
   const password=env.SITE_ACCESS_PASSWORD,secret=env.SITE_SESSION_SECRET;
   let origin=null;
   try{const u=new URL(env.SITE_PUBLIC_ORIGIN);if((u.protocol==='https:'||(testOnly===true&&u.protocol==='http:'&&['127.0.0.1','localhost'].includes(u.hostname)))&&
     !u.username&&!u.password&&u.pathname==='/'&&!u.search&&!u.hash)origin=u.origin;}catch{}
-  const enabled=typeof password==='string'&&password.length>=12&&Buffer.byteLength(password)<=1024&&
-    typeof secret==='string'&&Buffer.byteLength(secret)>=32&&Buffer.byteLength(secret)<=4096&&origin!==null;
+  const mode=env.KSTOCK_DEVICE_ACCESS_MODE??'off';
+  const baseReady=typeof secret==='string'&&Buffer.byteLength(secret)>=32&&Buffer.byteLength(secret)<=4096&&origin!==null;
+  const passwordEnabled=baseReady&&['off','pairing'].includes(mode)&&typeof password==='string'&&password.length>=12&&Buffer.byteLength(password)<=1024;
+  const deviceEnabled=baseReady&&['pairing','devices-only'].includes(mode);
+  const enabled=passwordEnabled||deviceEnabled;
+  const registry=deviceRegistry??(deviceEnabled?renderDeviceRegistry(env,now):null);
+  const inviteHash=env.KSTOCK_DEVICE_PAIRING_TOKEN_HASH;
+  const inviteUntil=Date.parse(env.KSTOCK_DEVICE_PAIRING_EXPIRES_AT??'');
   const hmac=(scope,value)=>crypto.createHmac('sha256',secret).update(scope+'\0'+value).digest('base64url');
-  const verifier=enabled?crypto.scryptSync(password,hmac('password-salt',origin),32):null;
+  const verifier=passwordEnabled?crypto.scryptSync(password,hmac('password-salt',origin),32):null;
+  const deviceMac=id=>hmac('registered-browser',origin+'\0'+id);
+  const canPair=()=>{
+    const current=now();
+    return deviceEnabled&&hashOK(inviteHash)&&Number.isFinite(inviteUntil)&&inviteUntil>current&&inviteUntil-current<=INVITE_MAX_MS;
+  };
   const sessions=new Map(),attempts=new Map();let totalFailures=0,globalUntil=0;
   const prune=()=>{const time=now();for(const [id,s]of sessions)if(time>=s.expiresAt)sessions.delete(id);
     for(const [id,a]of attempts)if(time>=a.until)attempts.delete(id);if(time>=globalUntil){totalFailures=0;globalUntil=time+WINDOW_MS;}};
@@ -24,12 +36,27 @@ function createPrivateSiteAccess({env={},now=Date.now,random=()=>crypto.randomBy
     const values=cookie.split(';').map(x=>x.trim()).filter(x=>x.startsWith(COOKIE+'='));
     if(values.length!==1)throw issue('SITE_AUTH_REQUIRED',401);
     const value=values[0].slice(COOKIE.length+1),match=/^([A-Za-z0-9_-]{32})\.([A-Za-z0-9_-]{43})$/.exec(value);
-    if(!match||!equal(match[2],hmac('session',match[1])))throw issue('SITE_AUTH_REQUIRED',401);
-    const s=sessions.get(match[1]);if(!s||now()>=s.expiresAt)throw issue('SITE_AUTH_REQUIRED',401);
-    return {id:match[1],expiresAt:s.expiresAt,csrfToken:hmac('csrf',match[1])};
+    if(!match)throw issue('SITE_AUTH_REQUIRED',401);
+    const id=match[1],registered=deviceEnabled&&equal(match[2],deviceMac(id));
+    const s=registered?registry.get(id):passwordEnabled&&equal(match[2],hmac('session',id))?sessions.get(id):null;
+    if(!s||now()>=s.expiresAt)throw issue('SITE_AUTH_REQUIRED',401);
+    return {id,expiresAt:s.expiresAt,csrfToken:hmac(registered?'device-csrf':'csrf',id),...(registered?{registered:true}:{})};
   }
-  return {enabled,origin,session,
+  function newId(){
+    const bytes=random();if(!Buffer.isBuffer(bytes)||bytes.length!==24)throw issue('SITE_ACCESS_UNAVAILABLE',503);
+    const id=bytes.toString('base64url');if(sessions.has(id))throw issue('SITE_ACCESS_UNAVAILABLE',503);
+    return id;
+  }
+  const cookieValue=(id,mac,ttl)=>COOKIE+'='+id+'.'+mac+'; Path=/; Max-Age='+ttl/1000+'; Secure; HttpOnly; SameSite=Strict';
+  return {enabled,origin,session,passwordEnabled,deviceEnabled,canPair,
+    pair(token,requestOrigin){
+      checkOrigin(requestOrigin,true);
+      if(!canPair()||!inviteOK(token)||!equal(hash(token),inviteHash))throw issue('SITE_PAIR_TOKEN_INVALID',401);
+      const id=newId(),{expiresAt}=registry.enroll(id,inviteHash,inviteUntil);
+      return {cookie:cookieValue(id,deviceMac(id),DEVICE_TTL_MS),expiresAt};
+    },
     login(value,peer,requestOrigin){
+      if(!passwordEnabled)throw issue('SITE_PASSWORD_DISABLED',403);
       ready();checkOrigin(requestOrigin,true);prune();
       const key=typeof peer==='string'?peer:'unknown',a=attempts.get(key);
       if((a?.count??0)>=MAX_FAILURES||totalFailures>=20||(!a&&attempts.size>=1000))throw issue('SITE_LOGIN_RATE_LIMITED',429);
@@ -40,19 +67,20 @@ function createPrivateSiteAccess({env={},now=Date.now,random=()=>crypto.randomBy
         throw issue('SITE_AUTH_REQUIRED',401);
       }
       attempts.delete(key);if(sessions.size>=MAX_SESSIONS)throw issue('SITE_SESSION_LIMIT',429);
-      const bytes=random();if(!Buffer.isBuffer(bytes)||bytes.length!==24)throw issue('SITE_ACCESS_UNAVAILABLE',503);
-      const id=bytes.toString('base64url');if(sessions.has(id))throw issue('SITE_ACCESS_UNAVAILABLE',503);
-      const expiresAt=now()+TTL_MS;sessions.set(id,{expiresAt});
-      return {cookie:COOKIE+'='+id+'.'+hmac('session',id)+'; Path=/; Max-Age='+TTL_MS/1000+'; Secure; HttpOnly; SameSite=Strict',expiresAt};
+      const id=newId(),expiresAt=now()+TTL_MS;sessions.set(id,{expiresAt});
+      return {cookie:cookieValue(id,hmac('session',id),TTL_MS),expiresAt};
     },
     check(cookie,csrf,requestOrigin,{write=false}={}){const s=session(cookie);checkOrigin(requestOrigin,write);
       if(!equal(csrf,s.csrfToken))throw issue('SITE_CSRF_REJECTED',403);return s;},
-    logout(cookie,csrf,requestOrigin){const s=this.check(cookie,csrf,requestOrigin,{write:true});sessions.delete(s.id);},
+    logout(cookie,csrf,requestOrigin){const s=this.check(cookie,csrf,requestOrigin,{write:true});
+      if(s.registered)registry.revoke(s.id);else sessions.delete(s.id);},
     clearCookie:()=>COOKIE+'=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict'
   };
 }
 function installPrivateSite(app,{env={},access=createPrivateSiteAccess({env}),dist=path.resolve(__dirname,'../frontend/dist')}={}){
   const express=require('express'),{loginHtml,loginScript,loginCss}=require('./privateSiteLogin');
+  const {deviceHtml,deviceJs}=require('./siteDevicePage');
+  const strictCsp="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
   const deny=(res,error)=>{const status=[401,403,429,503].includes(error?.status)?error.status:503;
     if(status===429)res.set('Retry-After',String(WINDOW_MS/1000));return res.status(status).json({error:error?.code??'SITE_ACCESS_UNAVAILABLE'});};
   app.use((req,res,next)=>{res.set('Cache-Control','no-store');res.set('Vary','Cookie');res.set('X-Robots-Tag','noindex, nofollow, noarchive');
@@ -62,8 +90,14 @@ function installPrivateSite(app,{env={},access=createPrivateSiteAccess({env}),di
   for(const prefix of ['/api/paper','/api/observation'])app.use(prefix,(req,res)=>res.status(404).json({error:'NOT_FOUND'}));
   app.get('/healthz',(req,res)=>res.status(204).end());
   app.get('/login',(req,res)=>{try{access.session(req.headers.cookie);return res.redirect(303,'/');}catch{}
-    res.set('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
-    res.status(access.enabled?200:503).type('html').send(loginHtml(access.enabled));});
+    res.set('Content-Security-Policy',strictCsp);
+    res.status(access.enabled?200:503).type('html').send(access.deviceEnabled&&!access.passwordEnabled?deviceHtml():loginHtml(access.enabled));});
+  app.get('/connect',(req,res)=>{
+    if(!access.deviceEnabled||Object.keys(req.query).length)return res.status(404).end();
+    res.set('Content-Security-Policy',strictCsp);
+    res.type('html').send(deviceHtml(access.canPair()));
+  });
+  app.get('/site-connect.js',(_req,res)=>access.deviceEnabled?res.type('application/javascript').send(deviceJs):res.status(404).end());
   app.get('/site-login.js',(req,res)=>res.type('application/javascript').send(loginScript));
   app.get('/site-login.css',(req,res)=>res.type('text/css').send(loginCss));
   const json=express.json({limit:'2kb',strict:true});
@@ -72,8 +106,14 @@ function installPrivateSite(app,{env={},access=createPrivateSiteAccess({env}),di
     const s=access.login(req.body.password,req.socket?.remoteAddress,req.headers.origin);
     res.set('Set-Cookie',s.cookie);res.json({expiresAt:new Date(s.expiresAt).toISOString()});
   }catch(e){deny(res,e);}finally{if(req.body&&typeof req.body==='object')delete req.body.password;}});
-  app.all(['/login','/site-login.js','/site-login.css','/healthz','/api/site-access/login'],(req,res)=>res.status(405).json({error:'METHOD_NOT_ALLOWED'}));
-  app.use((error,req,res,next)=>{if(req.path.toLowerCase().replace(/\/+$/,'')!=='/api/site-access/login')return next(error);
+  app.post('/api/site-access/connect',json,(req,res)=>{try{
+    if(!access.deviceEnabled||Object.keys(req.query).length||!req.body||Array.isArray(req.body)||
+      Object.keys(req.body).length!==1||!Object.hasOwn(req.body,'token'))throw issue('SITE_INPUT_INVALID',403);
+    const s=access.pair(req.body.token,req.headers.origin);
+    res.set('Set-Cookie',s.cookie);res.json({registered:true,expiresAt:new Date(s.expiresAt).toISOString()});
+  }catch(e){deny(res,e);}finally{if(req.body&&typeof req.body==='object')delete req.body.token;}});
+  app.all(['/login','/connect','/site-connect.js','/site-login.js','/site-login.css','/healthz','/api/site-access/login','/api/site-access/connect'],(req,res)=>res.status(405).json({error:'METHOD_NOT_ALLOWED'}));
+  app.use((error,req,res,next)=>{if(!['/api/site-access/login','/api/site-access/connect'].includes(req.path.toLowerCase().replace(/\/+$/,'')))return next(error);
     res.status(error.type==='entity.too.large'?413:400).json({error:'SITE_INPUT_INVALID'});});
   // Gate every route, including future routes and static fallbacks, before body parsing or providers.
   app.use((req,res,next)=>{try{
@@ -84,7 +124,7 @@ function installPrivateSite(app,{env={},access=createPrivateSiteAccess({env}),di
       {write:!['GET','HEAD'].includes(req.method)});
     next();
   }catch(e){if(!/^\/api(?:\/|$)/i.test(req.path)&&e.status===401)return res.redirect(303,'/login');deny(res,e);}});
-  app.get('/api/site-access/session',(req,res)=>res.json({expiresAt:new Date(req.siteSession.expiresAt).toISOString(),csrfToken:req.siteSession.csrfToken}));
+  app.get('/api/site-access/session',(req,res)=>res.json({expiresAt:new Date(req.siteSession.expiresAt).toISOString(),csrfToken:req.siteSession.csrfToken,...(req.siteSession.registered?{registered:true}:{})}));
   app.post('/api/site-access/logout',(req,res)=>{try{access.logout(req.headers.cookie,req.headers['x-site-csrf'],req.headers.origin);
     res.set('Set-Cookie',access.clearCookie());res.set('Clear-Site-Data','"cache", "storage"');res.status(204).end();}catch(e){deny(res,e);}});
   const staticFiles=express.static(dist,{index:false,maxAge:0,etag:false,lastModified:false,setHeaders:res=>res.setHeader('Cache-Control','no-store')});

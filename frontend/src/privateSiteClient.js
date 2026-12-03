@@ -5,12 +5,20 @@ export async function startPrivateSiteClient(mount,{window:win=window,document:d
   const lock=()=>{session=null;if(timer)win.clearTimeout(timer);hide();
     try{win.sessionStorage.clear();win.localStorage.clear();}catch{}
     win.location.replace('/login');};
+  const armExpiry=()=>{
+    if(timer)win.clearTimeout(timer);
+    if(!session)return;
+    const remaining=session.expiry-Date.now();
+    if(remaining<=0){lock();return;}
+    // Browser setTimeout clamps values above a signed 32-bit millisecond count.
+    timer=win.setTimeout(remaining>86400000?armExpiry:lock,Math.min(remaining,86400000));
+  };
   async function check(){
     if(checking)return;checking=true;hide();
     try{const r=await nativeFetch('/api/site-access/session',{credentials:'same-origin',cache:'no-store'});
       if(!r.ok)throw Error();const next=await r.json(),expiry=Date.parse(next.expiresAt);
       if(typeof next.csrfToken!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(next.csrfToken)||!Number.isFinite(expiry)||expiry<=Date.now())throw Error();
-      session={...next,expiry};if(timer)win.clearTimeout(timer);timer=win.setTimeout(lock,Math.max(0,expiry-Date.now()));
+      session={...next,expiry};armExpiry();
       doc.documentElement.style.visibility='';return true;
     }catch{lock();return false;}finally{checking=false;}
   }
@@ -26,9 +34,16 @@ export async function startPrivateSiteClient(mount,{window:win=window,document:d
     if(response.status===401){lock();throw Error('SITE_AUTH_REQUIRED');}return response;
   };
   const bar=doc.createElement('nav');bar.className='private-site-bar';bar.setAttribute('aria-label','비공개 접속');
-  const label=doc.createElement('span');label.textContent='비공개 접속 · 1시간 후 다시 인증';
-  const button=doc.createElement('button');button.type='button';button.textContent='로그아웃';
-  button.addEventListener('click',async()=>{button.disabled=true;try{await win.fetch('/api/site-access/logout',{method:'POST'});}finally{lock();}});
+  const label=doc.createElement('span');label.textContent=session.registered===true?'비공개 접속 · 이 브라우저 연결됨':'비공개 접속 · 1시간 후 다시 인증';
+  const button=doc.createElement('button');button.type='button';button.textContent=session.registered===true?'연결 해제':'로그아웃';
+  button.addEventListener('click',async()=>{
+    button.disabled=true;
+    try{
+      const response=await win.fetch('/api/site-access/logout',{method:'POST'});
+      if(!response.ok)throw Error('LOGOUT_NOT_CONFIRMED');
+      lock();
+    }catch{if(session){button.disabled=false;label.textContent='연결을 해제하지 못했어요. 다시 눌러 주세요.';}}
+  });
   bar.append(label,button);doc.body.prepend(bar);
   win.addEventListener('pagehide',hide);
   win.addEventListener('pageshow',event=>{if(event.persisted)void check();});

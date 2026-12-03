@@ -121,3 +121,66 @@ test('TEST_ONLY complete production server installs the gate before every real d
   assert.equal(r.status,200);assert.equal(providerCalls,0);
   assert.equal((await fetch(base+'/healthz')).status,204);
 });
+
+const {createDeviceRegistry,DEVICE_TTL_MS,INVITE_MAX_MS,hash}=require('../services/siteDeviceRegistry');
+function deviceFixture(t){
+  const root=fs.realpathSync(os.tmpdir()),tmp=fs.mkdtempSync(path.join(root,'kstock-test-device-')),directory=path.join(tmp,'registry');
+  t.after(()=>{assert.equal(path.dirname(tmp),root);assert.ok(path.basename(tmp).startsWith('kstock-test-device-'));fs.rmSync(tmp,{recursive:true,force:true});});
+  let clock=Date.now(),serial=0,mounted=true;
+  const token=require('node:crypto').randomBytes(32).toString('base64url');
+  const now=()=>clock, registry=()=>createDeviceRegistry({directory,now,verifyStorage:()=>mounted});
+  const config=(mode='pairing',overrides={})=>({...env(),KSTOCK_DEVICE_ACCESS_MODE:mode,
+    KSTOCK_DEVICE_PAIRING_TOKEN_HASH:hash(token),KSTOCK_DEVICE_PAIRING_EXPIRES_AT:new Date(clock+30*60000).toISOString(),...overrides});
+  const make=(mode,overrides)=>createPrivateSiteAccess({env:config(mode,overrides),deviceRegistry:registry(),now,random:()=>Buffer.alloc(24,++serial)});
+  return {make,config,token,registry,directory,advance:ms=>clock+=ms,unmount:()=>{mounted=false;}};
+}
+test('TEST_ONLY invitation is one-time and registered browser survives restart and password removal',t=>{
+  const f=deviceFixture(t),origin=env().SITE_PUBLIC_ORIGIN,a=f.make('pairing');
+  const legacy=a.login(env().SITE_ACCESS_PASSWORD,'peer',origin).cookie.split(';')[0];
+  assert.equal(a.session(legacy).registered,undefined);
+  assert.throws(()=>a.pair(f.token,'https://elsewhere.example.test'),{status:403});
+  assert.throws(()=>a.pair('B'.repeat(43),origin),{status:401});
+  const pair=a.pair(f.token,origin),cookie=pair.cookie.split(';')[0];
+  assert.match(pair.cookie,/Max-Age=7776000; Secure; HttpOnly; SameSite=Strict/);
+  assert.throws(()=>a.pair(f.token,origin),{status:401});
+  const state=fs.readFileSync(path.join(f.directory,'registry.json'),'utf8');
+  assert.equal(state.includes(f.token),false);assert.equal(state.includes(cookie.split('=')[1]),false);
+  const b=f.make('devices-only',{SITE_ACCESS_PASSWORD:undefined}),session=b.session(cookie);
+  assert.equal(b.enabled,true);assert.equal(b.passwordEnabled,false);assert.equal(session.registered,true);
+  assert.throws(()=>b.pair(f.token,origin),{status:401});
+  assert.throws(()=>b.login(env().SITE_ACCESS_PASSWORD,'peer',origin),{status:403});
+  assert.throws(()=>b.session(legacy),{status:401});assert.throws(()=>b.session(cookie+'a'),{status:401});
+  assert.throws(()=>b.check(cookie,'wrong',origin,{write:true}),{status:403});
+  b.logout(cookie,session.csrfToken,origin);assert.throws(()=>f.make('devices-only').session(cookie),{status:401});
+});
+test('TEST_ONLY expired, oversized-duration or unconfigured invites cannot enroll a browser; device mode fails closed',t=>{
+  const f=deviceFixture(t),origin=env().SITE_PUBLIC_ORIGIN,early=f.make('pairing');
+  f.advance(31*60000);assert.throws(()=>early.pair(f.token,origin),{status:401});
+  for(const x of [{KSTOCK_DEVICE_PAIRING_EXPIRES_AT:''},{KSTOCK_DEVICE_PAIRING_EXPIRES_AT:new Date(Date.now()+INVITE_MAX_MS+3600000).toISOString()},
+    {KSTOCK_DEVICE_PAIRING_TOKEN_HASH:'bad'}])assert.throws(()=>f.make('pairing',x).pair(f.token,origin),{status:401});
+  const d=f.make('devices-only'),p=d.pair(f.token,origin),cookie=p.cookie.split(';')[0];
+  f.advance(DEVICE_TTL_MS);assert.throws(()=>d.session(cookie),{status:401});
+  const off=f.make('off');assert.throws(()=>off.pair(f.token,origin),{status:401});
+  f.unmount();assert.throws(()=>d.session(cookie),{status:503});
+});
+test('TEST_ONLY browser connection requires explicit same-origin POST; unregistered browser never reaches analysis',async t=>{
+  const d=deviceFixture(t),f=await httpFixture(t,{env:d.config('devices-only'),deviceRegistry:d.registry()}),origin=env().SITE_PUBLIC_ORIGIN;
+  const landing=await f.request('/connect');assert.equal(landing.status,200);
+  const body=await landing.text();assert.match(body,/이 브라우저 연결/);assert.ok(!body.includes(d.token));
+  assert.match(landing.headers.get('x-robots-tag'),/noindex/);assert.match(landing.headers.get('referrer-policy'),/no-referrer/);
+  assert.equal((await f.request('/connect?token=TEST_ONLY')).status,404);
+  assert.doesNotMatch(await (await f.request('/login')).text(),/type="password"/);
+  const guest=await f.request('/favorites');assert.equal(guest.status,303);
+  assert.equal((await f.request('/api/future-data')).status,401);
+  const connect=(token,headers={})=>f.request('/api/site-access/connect',{method:'POST',headers:{'content-type':'application/json',origin,...headers},body:JSON.stringify({token})});
+  assert.equal((await connect(d.token,{origin:'https://other.example.test'})).status,403);
+  assert.equal((await connect('B'.repeat(43))).status,401);
+  const linked=await connect(d.token);assert.equal(linked.status,200);
+  const cookie=linked.headers.get('set-cookie').split(';')[0];
+  assert.equal((await connect(d.token)).status,401);
+  assert.match(await (await f.request('/favorites',{headers:{cookie}})).text(),/TEST_ONLY_PRIVATE_HTML/);
+  const {csrfToken,registered}=await (await f.request('/api/site-access/session',{headers:{cookie}})).json();assert.equal(registered,true);
+  assert.equal((await f.request('/api/future-data',{headers:{cookie}})).status,403);
+  assert.equal((await f.request('/api/site-access/logout',{method:'POST',headers:{cookie,origin,'x-site-csrf':csrfToken}})).status,204);
+  assert.equal((await f.request('/favorites',{headers:{cookie}})).status,303);assert.equal(f.calls(),0);
+});

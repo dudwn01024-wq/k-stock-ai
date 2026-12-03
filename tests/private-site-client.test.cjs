@@ -3,13 +3,13 @@ require('./helpers/local-only.cjs');
 const {test}=require('node:test'),assert=require('node:assert/strict');
 const {pathToFileURL}=require('node:url');
 const modulePromise=import(pathToFileURL(require.resolve('../frontend/src/privateSiteClient.js')));
-function fixture({authorized=true,expired=false}={}){
+function fixture({authorized=true,expired=false,registered=false}={}){
  const calls=[],events={},docEvents={},buttons=[],elements=[];let mounted=0,cleared=0;const redirects=[];
  const node=()=>({style:{},setAttribute(){},append(){},addEventListener(name,handler){this[name]=handler;}});
  const doc={documentElement:{style:{}},visibilityState:'visible',body:{prepend:x=>elements.push(x)},createElement:tag=>{const n=node();if(tag==='button')buttons.push(n);return n;},addEventListener:(n,h)=>docEvents[n]=h};
  const win={location:{origin:'https://private.example.test',replace:x=>redirects.push(x)},sessionStorage:{clear:()=>cleared++},localStorage:{clear:()=>cleared++},
-  setTimeout:(fn,ms)=>{events.expire=fn;return 1;},clearTimeout(){},addEventListener:(n,h)=>events[n]=h,
-  fetch:async(url,options)=>{calls.push({url,options});return {ok:authorized,status:authorized?200:401,json:async()=>({csrfToken:'A'.repeat(43),expiresAt:new Date(Date.now()+(expired?-1000:3600000)).toISOString()})};}};
+  setTimeout:(fn,ms)=>{events.expire=fn;events.delay=ms;return 1;},clearTimeout(){},addEventListener:(n,h)=>events[n]=h,
+  fetch:async(url,options)=>{calls.push({url,options});return {ok:authorized,status:authorized?200:401,json:async()=>({csrfToken:'A'.repeat(43),expiresAt:new Date(Date.now()+(expired?-1000:registered?90*86400000:3600000)).toISOString(),registered})};}};
  return {win,doc,calls,events,docEvents,buttons,redirects,mount:()=>mounted++,mounted:()=>mounted,cleared:()=>cleared};
 }
 test('TEST_ONLY authenticated bootstrap performs session check only and preserves cookie/CSRF for old holder transport',async()=>{
@@ -28,4 +28,12 @@ test('TEST_ONLY unavailable/expired session never mounts analysis; logout, back/
  f.events.pageshow({persisted:true});await new Promise(setImmediate);assert.equal(f.doc.documentElement.style.visibility,'');
  await f.buttons[0].click();assert.equal(f.calls.at(-1).url,'/api/site-access/logout');assert.equal(f.cleared(),2);assert.deepEqual(f.redirects,['/login']);
  const timer=fixture();await startPrivateSiteClient(timer.mount,{window:timer.win,document:timer.doc});timer.events.expire();assert.deepEqual(timer.redirects,['/login']);
+});
+
+test('TEST_ONLY registered 90-day session never installs an overflowing expiry timer',async()=>{
+ const {startPrivateSiteClient}=await modulePromise,f=fixture({registered:true});
+ await startPrivateSiteClient(f.mount,{window:f.win,document:f.doc});
+ assert.equal(f.mounted(),1);assert.equal(f.buttons[0].textContent,'연결 해제');
+ assert.equal(f.events.delay,86400000);f.events.expire();assert.deepEqual(f.redirects,[]);
+ await f.buttons[0].click();assert.deepEqual(f.redirects,['/login']);
 });
