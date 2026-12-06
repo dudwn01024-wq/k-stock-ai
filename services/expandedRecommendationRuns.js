@@ -44,7 +44,7 @@ function createExpandedRecommendationRuns({
   history=null,codeVersion=null,deepLimit=DEFAULT_DEEP_LIMIT,
   fastConcurrency=DEFAULT_FAST_CONCURRENCY,deepConcurrency=DEFAULT_DEEP_CONCURRENCY,
   aiEnabled=false,analyze=null,now=Date.now,makeId=randomUUID,maxEntries=MAX_RUNS_IN_MEMORY,
-  logFailure=line=>console.warn(line),logTiming=line=>console.info(line),getReuseContext=()=>null,onCompleted=()=>{}
+  logFailure=line=>console.warn(line),logTiming=line=>console.info(line),getReuseContext=()=>null,onCompleted=()=>{},prepareReportSupply=null
 }){
   if(![loadUniverse,fastScreen,deepReview,rank,logFailure].every(x=>typeof x==='function'))throw problem('EXPANDED_RUN_CONFIG_INVALID');
   if(!Number.isInteger(deepLimit)||deepLimit<20||deepLimit>60||
@@ -87,6 +87,7 @@ function createExpandedRecommendationRuns({
   }
   function reusable(run){
     const compatibility=currentCompatibility(),reuseKey=reuseKeyFor(compatibility);
+    if(run.reportOnly)return false;
     const completed=Date.parse(run.scanCompletedAt),age=now()-completed;
     return ['COMPLETED','PARTIAL'].includes(run.status)&&Number.isFinite(completed)&&age>=0&&age<EXPANDED_REUSE_TTL_MS&&
       run.stats?.universeCount===500&&run.fastResults?.length===500&&run.universeSnapshot?.stocks?.length===500&&
@@ -119,9 +120,9 @@ function createExpandedRecommendationRuns({
       return reusable(run)?reuseResponse(run):null;
     }catch{throw problem('EXPANDED_REUSE_GUARD_UNAVAILABLE',503);}
   }
-  function start(){
+  function start({reportOnly=false}={}){
     if(activeId)return {...get(activeId),alreadyRunning:true,externalCallsStarted:false};
-    const reused=recentCompleted();
+    const reused=reportOnly?null:recentCompleted();
     if(reused)return reused;
     // Only completed process-local snapshots are evicted; persisted history remains readable.
     while(runs.size>=maxEntries){
@@ -134,7 +135,7 @@ function createExpandedRecommendationRuns({
     const runId=makeId();
     if(!validId(runId)||runs.has(runId))throw problem('EXPANDED_RUN_ID_INVALID');
     const compatibility=currentCompatibility(),reuseKey=reuseKeyFor(compatibility);
-    const run={...compatibility,reuseKey,runId,scanId:runId,protocolVersion:RUN_PROTOCOL,status:'QUEUED',
+    const run={...compatibility,reuseKey,runId,scanId:runId,...(reportOnly?{reportOnly:true}:{}),protocolVersion:RUN_PROTOCOL,status:'QUEUED',
       reused:false,reuseTtlMs:EXPANDED_REUSE_TTL_MS,
       failureStage:null,failureReason:null,failureDiagnostic:null,
       timingsMs:{universe:null,fastScreen:null,deepReview:null,ai:null,total:null},
@@ -143,7 +144,7 @@ function createExpandedRecommendationRuns({
         deepTargetCount:0,deepCompleted:0,deepFailed:0,finalCandidateCount:0},
       requestStats:{universeRequests:0,officialTypeRequests:0,fastScreenRequests:0,deepReviewRequests:0,newsRequests:0,failedRequests:0},
       universeSnapshot:null,fastResults:null,recommendations:null,deepFailures:null,
-      aiStatus:aiEnabled?'NOT_REQUESTED':'DISABLED',history:{status:'NOT_CONFIGURED'},work:null};
+      aiStatus:aiEnabled&&!reportOnly?'NOT_REQUESTED':'DISABLED',history:{status:'NOT_CONFIGURED'},work:null};
     runs.set(runId,run);
     activeId=runId;
     run.work=Promise.resolve().then(async()=>{
@@ -194,7 +195,7 @@ function createExpandedRecommendationRuns({
           }
         });
         const rankedFast=rankFastScreenResults(screened.filter(x=>x.status==='READY'));
-        const deepTargets=rankedFast.slice(0,deepLimit).map(x=>({...x,name:x.stockName}));
+        const deepTargets=rankedFast.slice(0,reportOnly?40:deepLimit).map(x=>({...x,name:x.stockName}));
         const chosen=new Set(deepTargets.map(x=>x.symbol));
         run.fastResults=screened.map(x=>({
           ...x,fastStatus:x.status,deepReviewSelected:chosen.has(x.symbol),
@@ -204,6 +205,8 @@ function createExpandedRecommendationRuns({
         mark('fastScreen');
         run.status='DEEP_REVIEWING';
         failureStage='DEEP_REVIEW';
+        const reportSupply=reportOnly?await prepareReportSupply?.(deepTargets,runId):null;
+        if(reportOnly&&!(reportSupply instanceof Map&&reportSupply.size>0))throw problem('EXPANDED_REPORT_SUPPLY_UNAVAILABLE');
         const deep=await mapBounded(deepTargets,deepConcurrency,async(stock)=>{
           const observed={deepReviewRequests:0,newsRequests:0,failedRequests:0};
           const recordRequest=(category,failed=false)=>{
@@ -213,7 +216,7 @@ function createExpandedRecommendationRuns({
           };
           const recordFailure=()=>{observed.failedRequests++;};
           try{
-            const item=await deepReview(stock,{recordRequest,recordFailure});
+            const item=await deepReview(stock,{recordRequest,recordFailure,...(reportOnly?{reportSupply}:{})});
             if(!item||!Number.isFinite(item.score))
               throw problem('EXPANDED_DEEP_RESULT_INVALID');
             const linked=attachOutcomeBaseline(item,stock);
@@ -238,12 +241,12 @@ function createExpandedRecommendationRuns({
         run.scanCompletedAt=timestamp();
         // Preserve the entire pre-supply deep pool, including currently excluded
         // results. Never seed an autonomous pool from the final visible subset.
-        try{const latest=await onCompleted({id:runId,mode:'expanded500',scanStartedAt:run.scanStartedAt,
+        if(!reportOnly)try{const latest=await onCompleted({id:runId,mode:'expanded500',scanStartedAt:run.scanStartedAt,
           scanCompletedAt:run.scanCompletedAt,items:ranked,reviewSymbols:deepTargets.map(x=>x.symbol),stats:run.stats,codeVersion:run.codeVersion});
           if(latest!==undefined)run.kisLatest=latest;}
         catch(e){run.kisLatest={ready:false,reason:/^KIS_RECOMMENDATION_/.test(e.code??'')?e.code:'KIS_RECOMMENDATION_WRITE_FAILED'};}
         failureStage='HISTORY_WRITE';
-        if(history?.status().status==='CONFIGURED'){
+        if(!reportOnly&&history?.status().status==='CONFIGURED'){
           try{
             run.history=history.saveExpanded({scanId:runId,scanStartedAt:run.scanStartedAt,
               scanCompletedAt:run.scanCompletedAt,scanStatus:run.status,
@@ -252,7 +255,7 @@ function createExpandedRecommendationRuns({
               stats:run.stats,requestStats:run.requestStats,codeVersion:run.codeVersion,aiEnabled,runConfig,reuseKey:run.reuseKey});
           }catch(error){run.history={status:'FAILED',reason:error.code?.startsWith('HISTORY_')?error.code:'HISTORY_WRITE_FAILED'};}
         }
-        if(aiEnabled&&typeof analyze==='function'){
+        if(!reportOnly&&aiEnabled&&typeof analyze==='function'){
           failureStage='AI_EXPLANATION';
           const targets=ranked.filter(x=>['PRIORITY_CANDIDATE','CHASE_CAUTION'].includes(x.grade)).slice(0,3);
           if(targets.length){

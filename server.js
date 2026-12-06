@@ -799,7 +799,10 @@ const calculateStrategy =
         : null;
 
     // Recommendation supply is KIS-only; a missing cache remains pending.
-    const intradaySupplyAssessment=scheduledSupply.resolve(symbol);
+    const reportSupply=recommendationRequestContext.getStore()?.reportSupply;
+    const intradaySupplyAssessment=reportSupply instanceof Map?
+      (reportSupply.get(symbol)??{foreignerNet:null,institutionNet:null,screeningPassed:null,metadata:null,status:'UNAVAILABLE'}):
+      scheduledSupply.resolve(symbol);
     const foreignerNet=intradaySupplyAssessment.foreignerNet;
     const institutionNet=intradaySupplyAssessment.institutionNet;
     const supplyMetadata=intradaySupplyAssessment.metadata;
@@ -1711,7 +1714,7 @@ const buildRecommendationResult =
         ),
 
       dataMetadata: withDataMetadata(quote.dataMetadata,{daily:strategy.dataMetadata?.price,
-        supply:strategy.dataMetadata?.supply??scheduledSupply.resolve(stock.symbol).metadata}),
+        supply:strategy.dataMetadata?.supply??(recommendationRequestContext.getStore()?.reportSupply?null:scheduledSupply.resolve(stock.symbol).metadata)}),
       strategy: {
         decisionRole: 'SCREENING',
         priceBasis:strategy.priceBasis??null,
@@ -4496,15 +4499,18 @@ const expandedConfig=expandedSettings(process.env);
 const expandedUniverse=createRecommendationUniverse({headers:NAVER_HEADERS});
 const screeningSnapshotReuse=createScreeningSnapshotReuse();
 let currentFastScreen=null;
+const {createReportSupply}=require('./services/afterCloseDiscordSupply');
+const kstockReportSupply=createReportSupply({env:process.env,quota:scheduledQuota});
 const expandedRuns=createExpandedRecommendationRuns({
+  prepareReportSupply:kstockReportSupply.collect,
   getReuseContext:()=>scheduledSupply.reuseContext(),onCompleted:input=>autonomousKis.adopt(input),
   loadUniverse:async()=>{
     currentFastScreen=createKisRecommendationFastScreen({fetchDaily:fetchKisDailyOHLCV,reuse:screeningSnapshotReuse});
     return expandedUniverse.load();
   },
   fastScreen:stock=>currentFastScreen.screen(stock),
-  deepReview:(stock,{recordRequest,recordFailure})=>
-    recommendationRequestContext.run({recordRequest,recordFailure},()=>buildRecommendationResult(stock,{intradayVolume:true,dailySnapshot:currentFastScreen.snapshot(stock.symbol)})),
+  deepReview:(stock,{recordRequest,recordFailure,reportSupply})=>
+    recommendationRequestContext.run({recordRequest,recordFailure,reportSupply},()=>buildRecommendationResult(stock,{intradayVolume:true,dailySnapshot:currentFastScreen.snapshot(stock.symbol)})),
   rank:rankRecommendationResults,history:recommendationHistory,
   codeVersion:process.env.RENDER_GIT_COMMIT||('SOURCE_SHA256:'+hash([buildRecommendationResult,calculateStrategy,rankRecommendationResults].map(fn=>fn.toString()).join('\n'))),
   analyze:analyzeRecommendationsWithGemini,deepLimit:expandedConfig.deepLimit,
@@ -4557,6 +4563,15 @@ if(!favoriteAutomatic)autonomousKis.runAfterCloseOnce().catch(()=>console.error(
 registerHistoryRoutes(app,recommendationHistory,()=>[
   ...recommendationScans.pendingIds(),...expandedRuns.pendingIds()
 ]);
+const {createAfterCloseDiscord}=require('./services/afterCloseDiscord');
+const afterCloseDiscord=createAfterCloseDiscord({
+  env:process.env,runs:expandedRuns,directory:'/var/data/k-stock-discord-v1',
+  calendar:date=>favoriteDates.has(date),
+  canRun:()=>recommendationUniverseMode==='expanded500'&&kstockReportSupply.ready(),
+  audit:status=>console.info('[K-Stock AI] After-close Discord '+JSON.stringify(status))
+});
+if(afterCloseDiscord.enabled)setInterval(()=>{void afterCloseDiscord.tick();},30000).unref();
+
 
 // ========================================
 // KIS OHLCV TEST API
