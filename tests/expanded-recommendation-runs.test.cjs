@@ -183,3 +183,23 @@ test('TEST_ONLY unverified official type remains an explicit run blocker with no
   assert.equal(run.requestStats.universeRequests,3);assert.equal(run.requestStats.officialTypeRequests,0);
   assert.equal(f.calls.fast,0);assert.equal(f.calls.deep,0);assert.equal(f.calls.ai,0);
 });
+
+
+test('report-only preserves supply and grouped request diagnostics through wait',async()=>{
+  const supply={attempted:40,ready:1,dateMismatch:39,unavailable:0,requestFailures:0,stop:'COMPLETE'};
+  let i=0;
+  const f=fixture({prepareReportSupply:async(targets,id,record)=>{
+    assert.equal(targets.length,40);record(supply);return new Map([[targets[0].symbol,{}]]);
+  },deepReview:async(stock,{recordRequest,recordFailure})=>{
+    recordRequest('deep');recordRequest('news');
+    if(++i===1)recordFailure('news');
+    if(i===2)recordFailure('deep');
+    return {symbol:stock.symbol,score:0,grade:'EXCLUDED'};
+  }});
+  const report=await f.store.wait(f.store.start({reportOnly:true}).runId);
+  assert.equal(report.status,'COMPLETED');
+  assert.deepEqual(report.reportDiagnostics,{supply,deepRequestFailures:1,newsRequestFailures:1});
+  assert.equal(report.requestStats.failedRequests,2);
+  const normal=await f.store.wait(f.store.start().runId);
+  assert.equal(normal.reportDiagnostics,undefined);
+});

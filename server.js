@@ -37,9 +37,9 @@ const recommendationFetch=async (...args)=>{
       // Expanded-only provider calls have one bounded attempt per existing request.
       const options={...(args[1]||{}),redirect:'error',signal:AbortSignal.timeout(15000)};
       const response=await fetch(args[0],options);
-      if(!response.ok)context.recordFailure();
+      if(!response.ok)context.recordFailure(category);
       return response;
-    }catch(error){context.recordFailure();throw error;}
+    }catch(error){context.recordFailure(category);throw error;}
   }
   return fetch(...args);
 };

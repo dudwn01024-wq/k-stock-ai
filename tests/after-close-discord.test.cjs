@@ -73,3 +73,34 @@ test('unconfigured, holidays, early hours or unready data do not contact Discord
     assert.equal(await createAfterCloseDiscord({...options,...change}).tick(),'IDLE');
   assert.deepEqual(calls,[]);
 });
+
+test('report audits stale data and strategy exclusions without sending or logging contents',async t=>{
+  const stale=row(1), weak=row(2), missing=row(3), bad=row(4);
+  stale.dataMetadata.daily.sourceBusinessDate='2026-12-04';
+  weak.grade='WATCH_CANDIDATE';weak.strategy.trendPassed=false;
+  delete missing.supplyAssessment;
+  bad.strategy.stopLossPrice=bad.strategy.entryPrice;
+  const result={...run([stale,weak,missing,bad]),status:'PARTIAL',
+    stats:{fastFailed:2,fastInsufficient:3,deepTargetCount:40,deepFailed:1},requestStats:{failedRequests:4},
+    reportDiagnostics:{supply:{attempted:40,ready:38,dateMismatch:1,unavailable:0,requestFailures:1,stop:'COMPLETE',raw:'private-marker'},
+      deepRequestFailures:1,newsRequestFailures:1}};
+  const audit=[];
+  const {calls,options}=await setup(t,{audit:x=>audit.push(x),runs:{isRunning:()=>false,start:()=>result,wait:async()=>result}});
+  assert.equal(await createAfterCloseDiscord(options).tick(),'NO_VERIFIED_RECOMMENDATIONS');
+  assert.deepEqual(calls,['GET']);
+  assert.deepEqual(audit.map(x=>x.state),['CLAIMED','SCAN_DIAGNOSTICS','NO_VERIFIED_RECOMMENDATIONS']);
+  const x=audit[1].details;
+  assert.equal(x.decision,'NO_ELIGIBLE_ROWS');assert.equal(x.beforeCutoff,true);
+  assert.equal(x.conditions.trend.failed,1);assert.equal(x.conditions.trend.missing,3);
+  assert.deepEqual(x.rejected,{SAME_DAY_KIS_PRICE_UNVERIFIED:1,NOT_PRIORITY_CANDIDATE:1,SAME_DAY_KIS_SUPPLY_UNVERIFIED:1,LEVELS_INVALID:1});
+  assert.equal(x.supply.ready,38);assert.equal(x.scan.deepRequestFailures,1);assert.equal(x.scan.newsRequestFailures,1);
+  assert.doesNotMatch(JSON.stringify(audit),/private-marker|000001|11050|https:/);
+});
+test('eligible rows finishing after the cutoff are diagnosed without a dispatch',async t=>{
+  const audit=[], result=run([row()]);let finished=false;
+  const {calls,options}=await setup(t,{audit:x=>audit.push(x),now:()=>Date.parse(day+(finished?'T11:00:00Z':'T08:30:00Z')),
+    runs:{isRunning:()=>false,start:()=>result,wait:async()=>{finished=true;return result;}}});
+  assert.equal(await createAfterCloseDiscord(options).tick(),'NO_VERIFIED_RECOMMENDATIONS');
+  assert.deepEqual(calls,['GET']);
+  assert.equal(audit[1].details.decision,'ELIGIBLE_ROWS');assert.equal(audit[1].details.beforeCutoff,false);
+});

@@ -9,30 +9,38 @@ function createReportSupply({env,quota,factory=createKisDailyInvestor,now=Date.n
   const adapter=factory({env,quota,now,authorize:(symbol,input)=>scope===input&&scope.targetDate===kst(now())?.date&&scope.symbols.includes(symbol)});
   const ready=()=>{const s=quota.status();return s.ready===true&&s.rollbackProtection==='VERIFIED_V3_ANCHOR'&&
     !s.leaseActive&&s.queriesReservedToday+40<=610&&s.httpReservedToday+80<=1220&&adapter.availability().enabled===true;};
-  async function collect(targets,sourceAnalysisId){
+  async function collect(targets,sourceAnalysisId,onDiagnostics=()=>{}){
     const out=new Map(),clock=kst(now());
     const symbols=targets.map(x=>x.symbol);
-    if(scope||!clock||clock.minute<1050||clock.minute>=1185||!ready()||
-      symbols.length!==40||new Set(symbols).size!==40||symbols.some(s=>!/^[0-9]{6}$/.test(s)))return out;
+    const diagnostics={attempted:0,ready:0,dateMismatch:0,unavailable:0,requestFailures:0,stop:'COMPLETE'};
+    const finish=stop=>{try{onDiagnostics({...diagnostics,unattempted:Math.max(0,symbols.length-diagnostics.attempted),stop});}catch{}return out;};
+    if(scope)return finish('BUSY');
+    if(!clock||clock.minute<1050||clock.minute>=1185)return finish('OUTSIDE_WINDOW');
+    if(!ready())return finish('SUPPLY_NOT_READY');
+    if(symbols.length!==40||new Set(symbols).size!==40||symbols.some(s=>!/^[0-9]{6}$/.test(s)))return finish('INVALID_TARGETS');
     const operation={operationId:randomUUID(),targetDate:clock.date,sourceAnalysisId,symbols};
     let failures=0;scope=operation;
     try{
       quota.beginAfterClose(operation); // Uses the existing, separate 40-symbol lease and shared daily caps.
       for(const symbol of symbols){
         const current=kst(now());
-        if(current?.date!==clock.date||current.minute>=1185||failures>=3)break;
+        if(current?.date!==clock.date||current.minute>=1185){diagnostics.stop='WINDOW_EXPIRED';break;}
+        if(failures>=3){diagnostics.stop='ERROR_LIMIT';break;}
         const budget=quota.status();
-        if(!budget.ready||budget.leaseActive)break;
+        if(!budget.ready||budget.leaseActive){diagnostics.stop='QUOTA_BLOCKED';break;}
         await sleep(Math.max(0,budget.nextAt-now()));
         try{
+          diagnostics.attempted++;
           const data=await adapter.query(symbol,operation);
           const assessment=assessDailyInvestor(data,{now:now(),scoreEnabled:true});
-          if(assessment?.status==='READY')out.set(symbol,assessment);
+          if(assessment?.status==='READY'){out.set(symbol,assessment);diagnostics.ready++;}
+          else if(data?.status==='DATE_MISMATCH')diagnostics.dateMismatch++;
+          else diagnostics.unavailable++;
           failures=0;
-        }catch{failures++;}
+        }catch{failures++;diagnostics.requestFailures++;}
       }
-    }catch{}finally{scope=null;}
-    return out;
+    }catch{diagnostics.stop='COLLECTOR_FAILED';}finally{scope=null;}
+    return finish(diagnostics.stop);
   }
   return {ready,collect};
 }

@@ -135,7 +135,7 @@ function createExpandedRecommendationRuns({
     const runId=makeId();
     if(!validId(runId)||runs.has(runId))throw problem('EXPANDED_RUN_ID_INVALID');
     const compatibility=currentCompatibility(),reuseKey=reuseKeyFor(compatibility);
-    const run={...compatibility,reuseKey,runId,scanId:runId,...(reportOnly?{reportOnly:true}:{}),protocolVersion:RUN_PROTOCOL,status:'QUEUED',
+    const run={...compatibility,reuseKey,runId,scanId:runId,...(reportOnly?{reportOnly:true,reportDiagnostics:{supply:null,deepRequestFailures:0,newsRequestFailures:0}}:{}),protocolVersion:RUN_PROTOCOL,status:'QUEUED',
       reused:false,reuseTtlMs:EXPANDED_REUSE_TTL_MS,
       failureStage:null,failureReason:null,failureDiagnostic:null,
       timingsMs:{universe:null,fastScreen:null,deepReview:null,ai:null,total:null},
@@ -205,7 +205,7 @@ function createExpandedRecommendationRuns({
         mark('fastScreen');
         run.status='DEEP_REVIEWING';
         failureStage='DEEP_REVIEW';
-        const reportSupply=reportOnly?await prepareReportSupply?.(deepTargets,runId):null;
+        const reportSupply=reportOnly?await prepareReportSupply?.(deepTargets,runId,x=>{run.reportDiagnostics.supply=x;}):null;
         if(reportOnly&&!(reportSupply instanceof Map&&reportSupply.size>0))throw problem('EXPANDED_REPORT_SUPPLY_UNAVAILABLE');
         const deep=await mapBounded(deepTargets,deepConcurrency,async(stock)=>{
           const observed={deepReviewRequests:0,newsRequests:0,failedRequests:0};
@@ -214,7 +214,11 @@ function createExpandedRecommendationRuns({
             else observed.deepReviewRequests++;
             if(failed)observed.failedRequests++;
           };
-          const recordFailure=()=>{observed.failedRequests++;};
+          const recordFailure=category=>{
+            observed.failedRequests++;
+            if(reportOnly&&category==='news')run.reportDiagnostics.newsRequestFailures++;
+            else if(reportOnly&&category==='deep')run.reportDiagnostics.deepRequestFailures++;
+          };
           try{
             const item=await deepReview(stock,{recordRequest,recordFailure,...(reportOnly?{reportSupply}:{})});
             if(!item||!Number.isFinite(item.score))

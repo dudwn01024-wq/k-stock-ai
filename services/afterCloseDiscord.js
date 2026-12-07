@@ -7,30 +7,45 @@ const {verifiedDailyAssessment}=require('./kisDailyInvestor');
 
 const sendAfter=17*60+30, sendBefore=20*60, maxRows=5;
 const format=new Intl.NumberFormat('ko-KR',{maximumFractionDigits:2});
-function reportRows(run,date){
+function classifyReport(run,date){
+  const diagnostics={decision:'INVALID_SCAN',rowsReviewed:0,eligible:0,selected:0,rejected:{},
+    conditions:{trend:{missing:0,failed:0},volume:{missing:0,failed:0},supply:{missing:0,failed:0},news:{missing:0,failed:0}}};
+  const rows=[];
   if(sourceDate(date)!==date||!['COMPLETED','PARTIAL'].includes(run?.status)||
     kst(run.scanStartedAt)?.date!==date||kst(run.scanStartedAt)?.minute<15*60+40||
-    kst(run.scanCompletedAt)?.date!==date) return [];
-  const used=new Set(), rows=[];
+    kst(run.scanCompletedAt)?.date!==date) return {rows,diagnostics};
+  const used=new Set();
+  const reject=reason=>{diagnostics.rejected[reason]=(diagnostics.rejected[reason]??0)+1;};
   for(const item of run.recommendations??[]){
+    diagnostics.rowsReviewed++;
     const s=item?.strategy, a=item?.supplyAssessment;
-    if(!/^\d{6}$/.test(item?.symbol??'')||used.has(item.symbol)||item.grade!=='PRIORITY_CANDIDATE'||
-      item.requiredDataStatus!=='VALID'||s?.signal!=='BUY_CANDIDATE'||s.priceBasis!=='KIS_DAILY_CLOSE'||
-      sourceDate(item.dataMetadata?.daily?.sourceBusinessDate??s.dataMetadata?.price?.sourceBusinessDate)!==date||
-      a?.source!=='KIS_DAILY_INVESTOR'||a.status!=='READY'||a.dateBasis!=='PROVIDER_BUSINESS_DATE'||
-      sourceDate(a.sourceTradeDate)!==date||!verifiedDailyAssessment(a,s.foreignerNet,s.institutionNet))continue;
+    for(const [key,value] of [['trend',s?.trendPassed],['volume',s?.volumePassed],['supply',s?.supplyPassed],['news',item?.newsAssessment?.newsPassed]]){
+      if(value===false)diagnostics.conditions[key].failed++;
+      else if(value!==true)diagnostics.conditions[key].missing++;
+    }
+    if(!/^\d{6}$/.test(item?.symbol??'')||used.has(item.symbol)){reject('INVALID_OR_DUPLICATE_SYMBOL');continue;}
+    if(s?.priceBasis!=='KIS_DAILY_CLOSE'||
+      sourceDate(item.dataMetadata?.daily?.sourceBusinessDate??s.dataMetadata?.price?.sourceBusinessDate)!==date){reject('SAME_DAY_KIS_PRICE_UNVERIFIED');continue;}
+    if(a?.source!=='KIS_DAILY_INVESTOR'||a.status!=='READY'||a.dateBasis!=='PROVIDER_BUSINESS_DATE'||
+      sourceDate(a.sourceTradeDate)!==date||!verifiedDailyAssessment(a,s.foreignerNet,s.institutionNet)){reject('SAME_DAY_KIS_SUPPLY_UNVERIFIED');continue;}
+    if(item.requiredDataStatus!=='VALID'){reject('REQUIRED_DATA_INCOMPLETE');continue;}
+    if(item.grade!=='PRIORITY_CANDIDATE'){reject('NOT_PRIORITY_CANDIDATE');continue;}
+    if(s.signal!=='BUY_CANDIDATE'){reject('NOT_BUY_CANDIDATE');continue;}
     const {currentPrice,entryPrice,stopLossPrice,takeProfitPrice}=s;
     if(![currentPrice,entryPrice,stopLossPrice,takeProfitPrice].every(x=>typeof x==='number'&&Number.isFinite(x)&&x>0&&x<=1e9)||
-      !(stopLossPrice<entryPrice&&entryPrice<=currentPrice&&currentPrice<takeProfitPrice))continue;
+      !(stopLossPrice<entryPrice&&entryPrice<=currentPrice&&currentPrice<takeProfitPrice)){reject('LEVELS_INVALID');continue;}
     const name=typeof item.stockName==='string'?item.stockName.replace(/[^\p{L}\p{N} .()&+-]/gu,' ').replace(/\s+/g,' ').trim().slice(0,45):'';
-    if(!name)continue;
-    used.add(item.symbol); rows.push({name,code:item.symbol,currentPrice,entryPrice,stopLossPrice,takeProfitPrice});
-    if(rows.length===maxRows)break;
+    if(!name){reject('NAME_MISSING');continue;}
+    used.add(item.symbol);diagnostics.eligible++;
+    if(rows.length<maxRows)rows.push({name,code:item.symbol,currentPrice,entryPrice,stopLossPrice,takeProfitPrice});
   }
-  return rows;
+  diagnostics.selected=rows.length;
+  diagnostics.decision=rows.length?'ELIGIBLE_ROWS':'NO_ELIGIBLE_ROWS';
+  return {rows,diagnostics};
 }
-function formatReport(run,date){
-  const rows=reportRows(run,date);
+function reportRows(run,date){return classifyReport(run,date).rows;}
+function formatReport(run,date){return formatRows(reportRows(run,date),date);}
+function formatRows(rows,date){
   if(!rows.length)return null;
   const out=[`K-Stock | ${date} 장 마감 추천 ${rows.length}종목`,'기준가 = 해당 거래일 KRX 종가'];
   for(const [i,r] of rows.entries())out.push(`\n${i+1}. ${r.name} (${r.code})`,
@@ -63,7 +78,7 @@ function createAfterCloseDiscord({env={},runs,calendar=()=>false,canRun=()=>fals
   const endpoint=webhookEndpoint(env.KSTOCK_DISCORD_WEBHOOK_URL), channelId=env.KSTOCK_DISCORD_CHANNEL_ID;
   const enabled=env.KSTOCK_DISCORD_REPORT_ENABLED==='true'&&!!endpoint&&/^\d{16,22}$/.test(channelId??'')&&!!directory;
   let inFlight=false,lastDate=null;
-  const record=(date,state)=>{try{audit({date,state});}catch{}return state;};
+  const record=(date,state,details)=>{try{audit({date,state,...(details?{details}:{})});}catch{}return state;};
   async function tick(){
     const clock=kst(now()), date=clock?.date;
     if(!enabled||inFlight||!date||clock.minute<sendAfter||clock.minute>=sendBefore||
@@ -83,8 +98,23 @@ function createAfterCloseDiscord({env={},runs,calendar=()=>false,canRun=()=>fals
       if(!canRun()||runs.isRunning()){await append('SCAN_BUSY');return 'SCAN_BUSY';}
       const start=runs.start({reportOnly:true});
       const result=await runs.wait(start.runId);
-      const sendClock=kst(now()), content=formatReport(result,date);
-      if(!content||sendClock?.date!==date||sendClock.minute>=sendBefore){await append('NO_VERIFIED_RECOMMENDATIONS');return 'NO_VERIFIED_RECOMMENDATIONS';}
+      const sendClock=kst(now()), {rows,diagnostics}=classifyReport(result,date);
+      const beforeCutoff=sendClock?.date===date&&sendClock.minute<sendBefore;
+      const content=formatRows(rows,date);
+      const n=value=>Number.isSafeInteger(value)&&value>=0?value:null;
+      const scan=result?.stats, requests=result?.requestStats, extra=result?.reportDiagnostics;
+      const supply=extra?.supply;
+      const supplyStopCodes=['COMPLETE','BUSY','OUTSIDE_WINDOW','SUPPLY_NOT_READY','INVALID_TARGETS',
+        'WINDOW_EXPIRED','ERROR_LIMIT','QUOTA_BLOCKED','COLLECTOR_FAILED'];
+      record(date,'SCAN_DIAGNOSTICS',{...diagnostics,beforeCutoff,
+        scanStatus:['FAILED','PARTIAL','COMPLETED'].includes(result?.status)?result.status:'UNKNOWN',
+        scan:{fastFailed:n(scan?.fastFailed),fastInsufficient:n(scan?.fastInsufficient),deepTargets:n(scan?.deepTargetCount),
+          deepFailed:n(scan?.deepFailed),requestFailures:n(requests?.failedRequests),
+          deepRequestFailures:n(extra?.deepRequestFailures),newsRequestFailures:n(extra?.newsRequestFailures)},
+        supply:supply?{attempted:n(supply.attempted),unattempted:n(supply.unattempted),ready:n(supply.ready),dateMismatch:n(supply.dateMismatch),
+          unavailable:n(supply.unavailable),requestFailures:n(supply.requestFailures),
+          stop:supplyStopCodes.includes(supply.stop)?supply.stop:'UNKNOWN'}:null});
+      if(!content||!beforeCutoff){await append('NO_VERIFIED_RECOMMENDATIONS');return 'NO_VERIFIED_RECOMMENDATIONS';}
       await append('DISPATCH_RESERVED'); // A restart or ambiguous response never causes another post.
       const state=await postReport({endpoint,channelId,text:content,fetchImpl});
       await append(state);return state;
