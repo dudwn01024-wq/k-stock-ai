@@ -203,3 +203,20 @@ test('report-only preserves supply and grouped request diagnostics through wait'
   const normal=await f.store.wait(f.store.start().runId);
   assert.equal(normal.reportDiagnostics,undefined);
 });
+
+
+test('manual supply is prepared before deep review and is not sent through the report path',async()=>{
+  let manualCalls=0,reportCalls=0;
+  const supplies=new Map([['000001',{status:'READY'}]]);
+  const f=fixture({prepareManualSupply:async targets=>{manualCalls++;assert.equal(targets.length,40);return supplies;},
+    prepareReportSupply:async()=>{reportCalls++;return supplies;},
+    deepReview:async (stock,context)=>{
+      assert.equal(context.manualSupply??context.reportSupply,supplies);
+      assert.ok(Boolean(context.reportSupply)!==Boolean(context.manualSupply));
+      return {symbol:stock.symbol,score:3,grade:'WATCH_CANDIDATE'};
+    }});
+  const report=f.store.start({reportOnly:true});assert.throws(()=>f.store.start(),{code:'EXPANDED_REPORT_IN_PROGRESS'});
+  assert.equal((await f.store.wait(report.runId)).stats.deepCompleted,40);
+  const manual=f.store.start();assert.equal((await f.store.wait(manual.runId)).stats.deepCompleted,40);
+  assert.deepEqual([manualCalls,reportCalls],[1,1]);
+});

@@ -44,3 +44,18 @@ test('mixed supply attempts distinguish unattempted rows after early stop',async
  const h=harness({mixed:true});let d;const m=await h.seller.collect(symbols,'fixture',x=>d=x);
  assert.equal(m.size,1);assert.deepEqual(d,{attempted:5,ready:1,dateMismatch:1,unavailable:0,requestFailures:3,unattempted:35,stop:'ERROR_LIMIT'});
 });
+
+
+test('manual fallback can collect just the missing symbols at 21:00, only on a configured trading date',async()=>{
+  const now=()=>Date.parse(day+'T12:00:00Z');let blocked=true,calls=0;
+  const manual=createReportSupply({manual:true,calendar:d=>!blocked&&d===day,now,sleep:async()=>{},
+    quota:{status:()=>({ready:true,rollbackProtection:'VERIFIED_V3_ANCHOR',queriesReservedToday:40,httpReservedToday:80,nextAt:0}),
+      beginAfterClose:scope=>{assert.equal(scope.manual,true);assert.equal(scope.symbols.length,2);}},
+    factory:({authorize})=>({availability:()=>({enabled:true}),query:async(symbol,scope)=>{
+      calls++;assert.ok(authorize(symbol,scope));
+      return normalizeDailyInvestor({rt_cd:'0',output:[{stck_bsop_date:'20261207',frgn_ntby_qty:'20',orgn_ntby_qty:'30'}]},
+        {symbol,targetDate:day,observedAt:new Date(now()).toISOString()});
+    }})});
+  assert.equal((await manual.collect(symbols.slice(0,2),'manual')).size,0);assert.equal(calls,0);
+  blocked=false;assert.equal((await manual.collect(symbols.slice(0,2),'manual')).size,2);assert.equal(calls,2);
+});

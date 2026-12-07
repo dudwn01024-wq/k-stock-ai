@@ -31,3 +31,23 @@ test('TEST_ONLY uncertain charged operation is not replayed; next-day intraday l
   f.at('2026-10-15T09:31:00+09:00');const next=q2.reserve({symbol:'000001',date:'2026-10-15',inputCode:'1',pass:0,probe:true});q2.finish(next);assert.equal(q2.status().queriesReservedToday,1);
   assert.equal(q2.status().afterClose,null);assert.throws(()=>q2.beginAfterClose(context));
 });
+
+
+test('manual missing symbols use the same cap without replacing the automatic scan after restart',t=>{
+  const f=fixture(t),q=f.quota;q.beginAfterClose(context);
+  const ticket=q.reserveAfterClose({...context,symbol:symbols[0]});q.beforeHttp(ticket,'data');q.finish(ticket);f.advance();
+  f.at('2026-10-14T21:05:00+09:00');
+  const manual={...context,manual:true,operationId:'c9e25d20-7c40-4c86-a150-202610140002',sourceAnalysisId:'MANUAL',symbols:[symbols[1]]};
+  assert.throws(()=>q.beginAfterClose({...manual,symbols:Array(41).fill(symbols[1])}));
+  q.beginAfterClose(manual);
+  assert.throws(()=>q.reserveAfterClose({...manual,symbol:symbols[0]}),{code:'KIS_SCHEDULE_QUOTA_AFTER_CLOSE_SCOPE_INVALID'});
+  const lease=q.reserveAfterClose({...manual,symbol:symbols[1]});q.beforeHttp(lease,'auth');q.beforeHttp(lease,'data');q.finish(lease);f.advance();
+  const reopened=f.make();assert.equal(reopened.initialize().ready,true);
+  assert.equal(reopened.status().queriesReservedToday,2);assert.equal(reopened.status().httpReservedToday,4);
+  assert.equal(reopened.status().afterClose.sourceAnalysisId,context.sourceAnalysisId);
+  assert.throws(()=>reopened.reserveAfterClose({...manual,symbol:symbols[1]}),{code:'KIS_SCHEDULE_QUOTA_ALREADY_ATTEMPTED'});
+  assert.throws(()=>reopened.beginAfterClose({...manual,sourceAnalysisId:'SECOND-RUN'}),{code:'KIS_SCHEDULE_QUOTA_AFTER_CLOSE_SCOPE_CHANGED'});
+  f.at('2026-10-15T17:40:00+09:00');
+  reopened.beginAfterClose({...manual,targetDate:'2026-10-15'});
+  assert.equal(reopened.status().afterClose,null);assert.equal(reopened.status().queriesReservedToday,0);
+});

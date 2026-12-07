@@ -803,7 +803,7 @@ const calculateStrategy =
     const reportSupply=requestContext?.reportSupply;
     const intradaySupplyAssessment=reportSupply instanceof Map?
       (reportSupply.get(symbol)??{foreignerNet:null,institutionNet:null,screeningPassed:null,metadata:null,status:'UNAVAILABLE'}):
-      ((requestContext?.manualExpanded?generalSupplyCache.resolve(symbol,rows[0]?.date):null)??scheduledSupply.resolve(symbol));
+      ((requestContext?.manualExpanded?resolveGeneralSupply(symbol,rows[0]?.date,requestContext.manualSupply):null)??scheduledSupply.resolve(symbol));
     const foreignerNet=intradaySupplyAssessment.foreignerNet;
     const institutionNet=intradaySupplyAssessment.institutionNet;
     const supplyMetadata=intradaySupplyAssessment.metadata;
@@ -4504,7 +4504,24 @@ const {createReportSupply}=require('./services/afterCloseDiscordSupply');
 const kstockReportSupply=createReportSupply({env:process.env,quota:scheduledQuota});
 const {createGeneralSupplyCache}=require('./services/generalSupplyCache');
 const generalSupplyCache=createGeneralSupplyCache({directory:'/var/data/k-stock-general-supply-v1',storageReady:()=>scheduledQuota.status().ready===true});
+const manualSupplyCache=createGeneralSupplyCache({directory:'/var/data/k-stock-manual-supply-v1',storageReady:()=>scheduledQuota.status().ready===true});
+const kstockManualSupply=createReportSupply({env:process.env,quota:scheduledQuota,manual:true,calendar:date=>favoriteDates.has(date)});
+function resolveGeneralSupply(symbol,date,manualSupply){
+  const live=manualSupply?.get(symbol);
+  return (live?.sourceTradeDate===date&&live?.status==='READY'?live:null)??manualSupplyCache.resolve(symbol,date)??generalSupplyCache.resolve(symbol,date);
+}
 const expandedRuns=createExpandedRecommendationRuns({
+  prepareManualSupply:async (targets,runId)=>{
+    const day=require('./services/kisIntradaySupplyPolicy').kst(Date.now())?.date;
+    const missing=targets.slice(0,40).filter(({symbol})=>{
+      const priceDate=currentFastScreen.snapshot(symbol)?.rows?.[0]?.date;
+      return /^\d{6}$/.test(symbol)&&priceDate===day&&!resolveGeneralSupply(symbol,day);
+    });
+    if(missing.length===0)return null;
+    const rows=await kstockManualSupply.collect(missing,runId,diagnostics=>console.info('[K-Stock AI] General analysis supply direct '+JSON.stringify(diagnostics)));
+    manualSupplyCache.publish(rows);
+    return rows;
+  },
   prepareReportSupply:async (...args)=>{
     const supply=await kstockReportSupply.collect(...args);
     const result=generalSupplyCache.publish(supply);
@@ -4512,16 +4529,16 @@ const expandedRuns=createExpandedRecommendationRuns({
     return supply;
   },
   getReuseContext:()=>{
-    const saved=generalSupplyCache.reuseContext(),scheduled=scheduledSupply.reuseContext();
-    return saved?require('node:crypto').createHash('sha256').update(JSON.stringify([scheduled,saved])).digest('hex'):scheduled;
+    const saved=generalSupplyCache.reuseContext(),manual=manualSupplyCache.reuseContext(),scheduled=scheduledSupply.reuseContext();
+    return saved||manual?require('node:crypto').createHash('sha256').update(JSON.stringify([scheduled,saved,manual])).digest('hex'):scheduled;
   },onCompleted:input=>autonomousKis.adopt(input),
   loadUniverse:async()=>{
     currentFastScreen=createKisRecommendationFastScreen({fetchDaily:fetchKisDailyOHLCV,reuse:screeningSnapshotReuse});
     return expandedUniverse.load();
   },
   fastScreen:stock=>currentFastScreen.screen(stock),
-  deepReview:(stock,{recordRequest,recordFailure,reportSupply})=>
-    recommendationRequestContext.run({recordRequest,recordFailure,reportSupply,manualExpanded:!(reportSupply instanceof Map)},()=>buildRecommendationResult(stock,{intradayVolume:true,dailySnapshot:currentFastScreen.snapshot(stock.symbol)})),
+  deepReview:(stock,{recordRequest,recordFailure,reportSupply,manualSupply})=>
+    recommendationRequestContext.run({recordRequest,recordFailure,reportSupply,manualSupply,manualExpanded:!(reportSupply instanceof Map)},()=>buildRecommendationResult(stock,{intradayVolume:true,dailySnapshot:currentFastScreen.snapshot(stock.symbol)})),
   rank:rankRecommendationResults,history:recommendationHistory,
   codeVersion:process.env.RENDER_GIT_COMMIT||('SOURCE_SHA256:'+hash([buildRecommendationResult,calculateStrategy,rankRecommendationResults].map(fn=>fn.toString()).join('\n'))),
   analyze:analyzeRecommendationsWithGemini,deepLimit:expandedConfig.deepLimit,

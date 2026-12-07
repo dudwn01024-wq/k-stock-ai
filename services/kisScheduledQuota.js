@@ -38,13 +38,15 @@ function createScheduledQuota({directory,now=Date.now,io=fs,verifyStorage=()=>fa
       !(s.commit.previousChecksum===null||checksum(s.commit.previousChecksum))))throw error('KIS_SCHEDULE_QUOTA_STORAGE_INVALID');
     let count=0;for(const [key,passes]of Object.entries(s.attempts)){
       if(!/^[1-5]:\d{6}$/.test(key)||!Array.isArray(passes)||passes.length<1||passes.length>2||new Set(passes).size!==passes.length||passes.some(x=>x!==0&&x!==1))throw error('KIS_SCHEDULE_QUOTA_STORAGE_INVALID');count+=passes.length;}
-    const operation=s.afterClose??null,dailyCount=operation?Object.keys(operation.attempts??{}).length:0;
-    if(operation&&(![VERSION,PREVIOUS_VERSION].includes(s.version)||!uuid(operation.id)||operation.targetDate!==s.day||typeof operation.sourceAnalysisId!=='string'||
-      !Array.isArray(operation.symbols)||operation.symbols.length!==40||new Set(operation.symbols).size!==40||operation.symbols.some(x=>!/^\d{6}$/.test(x))||
-      !operation.attempts||typeof operation.attempts!=='object'||Array.isArray(operation.attempts)||dailyCount>40||
+    const operation=s.afterClose??null,manual=s.manualClose??null;
+    const validClose=(operation,exact)=>!operation||!(![VERSION,PREVIOUS_VERSION].includes(s.version)||!uuid(operation.id)||operation.targetDate!==s.day||typeof operation.sourceAnalysisId!=='string'||
+      !Array.isArray(operation.symbols)||operation.symbols.length<1||operation.symbols.length>40||(exact&&operation.symbols.length!==40)||new Set(operation.symbols).size!==operation.symbols.length||operation.symbols.some(x=>!/^\d{6}$/.test(x))||
+      !operation.attempts||typeof operation.attempts!=='object'||Array.isArray(operation.attempts)||Object.keys(operation.attempts).length>40||
       Object.entries(operation.attempts).some(([symbol,item])=>!operation.symbols.includes(symbol)||!Number.isSafeInteger(item.httpAttempts)||item.httpAttempts<0||item.httpAttempts>2||
         ![item.authAttempts,item.dataAttempts].every(x=>Number.isSafeInteger(x)&&x>=0&&x<=1)||item.authAttempts+item.dataAttempts!==item.httpAttempts)||
-      !Number.isSafeInteger(operation.httpBaseline)||operation.httpBaseline<0||operation.httpBaseline>s.httpAttempts))throw error('KIS_SCHEDULE_QUOTA_STORAGE_INVALID');
+      !Number.isSafeInteger(operation.httpBaseline)||operation.httpBaseline<0||operation.httpBaseline>s.httpAttempts);
+    if(!validClose(operation,true)||!validClose(manual,false))throw error('KIS_SCHEDULE_QUOTA_STORAGE_INVALID');
+    const dailyCount=Object.keys(operation?.attempts??{}).length+Object.keys(manual?.attempts??{}).length;
     const daily=s.dailyClose??null,attempts=daily?Object.entries(daily.attempts??{}):[];
     if(daily&&(s.version!==VERSION||!uuid(daily.id)||daily.protocolVersion!==DAILY_POLICY.version||daily.targetDate!==s.day||
       !/^[A-Za-z0-9-]{1,80}$/.test(daily.sourceAnalysisId??'')||!Array.isArray(daily.symbols)||daily.symbols.length<1||daily.symbols.length>61||
@@ -57,7 +59,7 @@ function createScheduledQuota({directory,now=Date.now,io=fs,verifyStorage=()=>fa
     if(count+dailyCount+attempts.length!==s.queries||Object.keys(s.slots).some(x=>!/^\d$/.test(x)||!INPUTS.some(i=>i.code===x)))throw error('KIS_SCHEDULE_QUOTA_STORAGE_INVALID');
     for(const input of INPUTS){const n=Object.entries(s.attempts).filter(([key])=>key.startsWith(input.code+':')).reduce((n,[,p])=>n+p.length,0);if((s.slots[input.code]??0)!==n||n>122)throw error('KIS_SCHEDULE_QUOTA_STORAGE_INVALID');}
     if(s.lease&&(!uuid(s.lease.id)||!validOwner(s.lease.owner)||!Number.isSafeInteger(s.lease.startedAt)||
-      !(s.lease.lane==='AFTER_CLOSE'?operation?.attempts[s.lease.symbol]:s.lease.lane==='DAILY_AFTER_CLOSE'?daily?.attempts[s.lease.key]:INPUTS.some(x=>x.code===s.lease.inputCode))||!Number.isSafeInteger(s.lease.httpAttempts)||s.lease.httpAttempts<0||s.lease.httpAttempts>2))throw error('KIS_SCHEDULE_QUOTA_STORAGE_INVALID');
+      !(s.lease.lane==='AFTER_CLOSE'?operation?.attempts[s.lease.symbol]:s.lease.lane==='MANUAL_CLOSE'?manual?.attempts[s.lease.symbol]:s.lease.lane==='DAILY_AFTER_CLOSE'?daily?.attempts[s.lease.key]:INPUTS.some(x=>x.code===s.lease.inputCode))||!Number.isSafeInteger(s.lease.httpAttempts)||s.lease.httpAttempts<0||s.lease.httpAttempts>2))throw error('KIS_SCHEDULE_QUOTA_STORAGE_INVALID');
     return s;
   }
   function validOutcome(x){return x&&['READY','DATE_MISMATCH','UNAVAILABLE','LOOKUP_FAILED','UNVERIFIED_AFTER_RESTART'].includes(x.status)&&
@@ -75,7 +77,7 @@ function createScheduledQuota({directory,now=Date.now,io=fs,verifyStorage=()=>fa
   const anchor=s=>({phase:'COMMITTED',generation:s.commit.generation,revision:s.commit.revision,ledgerChecksum:digest(s)});
   const matches=(s,a)=>s.version===VERSION&&a.phase==='COMMITTED'&&s.commit.generation===a.generation&&s.commit.revision===a.revision&&digest(s)===a.ledgerChecksum;
   function load(){const {s,m}=pair();if(m.version!==VERSION||!matches(s,m.payload))throw error('KIS_SCHEDULE_QUOTA_ROLLBACK_BLOCKED');return s;}
-  const empty=day=>({version:VERSION,day,queries:0,httpReserved:0,httpAttempts:0,slots:{},attempts:{},probeIssued:false,nextAt:0,lease:null,afterClose:null,dailyClose:null,
+  const empty=day=>({version:VERSION,day,queries:0,httpReserved:0,httpAttempts:0,slots:{},attempts:{},probeIssued:false,nextAt:0,lease:null,afterClose:null,dailyClose:null,manualClose:null,
     commit:{generation:randomUUID(),revision:0,previousChecksum:null}});
   function persist(s,previous){s.commit={generation:previous.commit.generation,revision:previous.commit.revision+1,previousChecksum:digest(previous)};
     if(!Number.isSafeInteger(s.commit.revision))throw error('KIS_SCHEDULE_QUOTA_STORAGE_INVALID');
@@ -150,34 +152,34 @@ function createScheduledQuota({directory,now=Date.now,io=fs,verifyStorage=()=>fa
     s.queries++;s.httpReserved+=2;s.slots[input.code]=(s.slots[input.code]??0)+1;s.attempts[key]=[...passes,context.pass];s.probeIssued||=context.probe;s.nextAt=now()+2000;
     s.lease={id:randomUUID(),owner,startedAt:now(),inputCode:input.code,httpAttempts:0};return {save:true,value:{id:s.lease.id,date:s.day,deadlineAt:Math.min(now()+10000,start+12*60000)}};
   });}
-  function beginAfterClose(context){return transaction(s=>{const clock=kst(now());
-    if(!clock||clock.date!==context?.targetDate||clock.minute<940||!uuid(context.operationId)||typeof context.sourceAnalysisId!=='string'||
-      !/^[A-Za-z0-9-]{1,80}$/.test(context.sourceAnalysisId)||!Array.isArray(context.symbols)||context.symbols.length!==40||
-      new Set(context.symbols).size!==40||context.symbols.some(x=>!/^\d{6}$/.test(x)))throw error('KIS_SCHEDULE_QUOTA_AFTER_CLOSE_SCOPE_INVALID',400);
+  function beginAfterClose(context){return transaction(s=>{const clock=kst(now()),manual=context?.manual===true, lane=manual?'manualClose':'afterClose';
+    if(!clock||clock.date!==context?.targetDate||clock.minute<940||(manual&&(clock.minute<1050||clock.minute>=1435))||!uuid(context.operationId)||typeof context.sourceAnalysisId!=='string'||
+      !/^[A-Za-z0-9-]{1,80}$/.test(context.sourceAnalysisId)||!Array.isArray(context.symbols)||context.symbols.length<1||context.symbols.length>40||(!manual&&context.symbols.length!==40)||
+      new Set(context.symbols).size!==context.symbols.length||context.symbols.some(x=>!/^\d{6}$/.test(x)))throw error('KIS_SCHEDULE_QUOTA_AFTER_CLOSE_SCOPE_INVALID',400);
     if(clock.date<s.day)throw error('KIS_SCHEDULE_QUOTA_CLOCK_ROLLBACK',409);
     if(s.lease&&alive(s.lease.owner))throw error('KIS_SCHEDULE_QUOTA_BUSY',409);
     if(clock.date>s.day)Object.assign(s,empty(clock.date));else s.lease=null;
-    if(s.afterClose){if(s.afterClose.id!==context.operationId||s.afterClose.sourceAnalysisId!==context.sourceAnalysisId||
-      JSON.stringify(s.afterClose.symbols)!==JSON.stringify(context.symbols))throw error('KIS_SCHEDULE_QUOTA_AFTER_CLOSE_SCOPE_CHANGED',409);return {value:structuredClone(s.afterClose)};}
-    if(s.queries+40>610||s.httpReserved+80>1220)throw error('KIS_SCHEDULE_QUOTA_EXHAUSTED',429);
-    s.afterClose={id:context.operationId,targetDate:clock.date,sourceAnalysisId:context.sourceAnalysisId,symbols:[...context.symbols],attempts:{},httpBaseline:s.httpAttempts,startedAt:new Date(now()).toISOString()};
-    return {save:true,value:structuredClone(s.afterClose)};
+    if(s[lane]){if(s[lane].id!==context.operationId||s[lane].sourceAnalysisId!==context.sourceAnalysisId||
+      JSON.stringify(s[lane].symbols)!==JSON.stringify(context.symbols))throw error('KIS_SCHEDULE_QUOTA_AFTER_CLOSE_SCOPE_CHANGED',409);return {value:structuredClone(s[lane])};}
+    if(s.queries+context.symbols.length>610||s.httpReserved+2*context.symbols.length>1220)throw error('KIS_SCHEDULE_QUOTA_EXHAUSTED',429);
+    s[lane]={id:context.operationId,targetDate:clock.date,sourceAnalysisId:context.sourceAnalysisId,symbols:[...context.symbols],attempts:{},httpBaseline:s.httpAttempts,startedAt:new Date(now()).toISOString()};
+    return {save:true,value:structuredClone(s[lane])};
   });}
-  function reserveAfterClose(context){return transaction(s=>{const clock=kst(now()),operation=s.afterClose;
-    if(!clock||clock.date!==context?.targetDate||clock.date!==s.day||clock.minute<940||operation?.id!==context.operationId||
+  function reserveAfterClose(context){return transaction(s=>{const clock=kst(now()),manual=context?.manual===true,operation=manual?s.manualClose:s.afterClose;
+    if(!clock||clock.date!==context?.targetDate||clock.date!==s.day||clock.minute<940||(manual&&(clock.minute<1050||clock.minute>=1435))||operation?.id!==context.operationId||
       operation.sourceAnalysisId!==context.sourceAnalysisId||!operation.symbols.includes(context.symbol))throw error('KIS_SCHEDULE_QUOTA_AFTER_CLOSE_SCOPE_INVALID',409);
     if(s.lease&&alive(s.lease.owner))throw error('KIS_SCHEDULE_QUOTA_BUSY',409);
     if(now()<s.nextAt)throw error('KIS_SCHEDULE_QUOTA_PACED',429);
     if(operation.attempts[context.symbol])throw error('KIS_SCHEDULE_QUOTA_ALREADY_ATTEMPTED',409);
     if(Object.keys(operation.attempts).length>=40||s.queries>=610||s.httpReserved+2>1220)throw error('KIS_SCHEDULE_QUOTA_EXHAUSTED',429);
     operation.attempts[context.symbol]={httpAttempts:0,authAttempts:0,dataAttempts:0,reservedAt:new Date(now()).toISOString()};s.queries++;s.httpReserved+=2;s.nextAt=now()+2000;
-    s.lease={id:randomUUID(),owner,startedAt:now(),lane:'AFTER_CLOSE',symbol:context.symbol,httpAttempts:0};
+    s.lease={id:randomUUID(),owner,startedAt:now(),lane:manual?'MANUAL_CLOSE':'AFTER_CLOSE',symbol:context.symbol,httpAttempts:0};
     return {save:true,value:{id:s.lease.id,date:s.day,deadlineAt:Math.min(now()+10000,Date.parse(clock.date+'T23:59:59.999+09:00'))}};
   });}
   function beforeHttp(ticket,kind){return transaction(s=>{const clock=kst(now());if(!clock||clock.date!==ticket?.date||s.day!==ticket.date||s.lease?.id!==ticket.id||s.lease.owner.boot!==owner.boot)throw error('KIS_SCHEDULE_QUOTA_LEASE_INVALID',409);
     if(now()>=ticket.deadlineAt)throw error('KIS_SCHEDULE_QUOTA_OUTSIDE_SLOT',409);
     if(s.lease.httpAttempts>=2)throw error('KIS_SCHEDULE_QUOTA_HTTP_EXHAUSTED',429);
-    if(s.lease.lane==='AFTER_CLOSE'){const field=kind==='auth'?'authAttempts':kind==='data'?'dataAttempts':null,item=s.afterClose.attempts[s.lease.symbol];
+    if(['AFTER_CLOSE','MANUAL_CLOSE'].includes(s.lease.lane)){const field=kind==='auth'?'authAttempts':kind==='data'?'dataAttempts':null,item=(s.lease.lane==='MANUAL_CLOSE'?s.manualClose:s.afterClose).attempts[s.lease.symbol];
       if(!field||item[field]>=1)throw error('KIS_SCHEDULE_QUOTA_HTTP_EXHAUSTED',429);item[field]++;item.httpAttempts++;}
     if(s.lease.lane==='DAILY_AFTER_CLOSE'){const field=kind==='auth'?'authAttempts':kind==='data'?'dataAttempts':null,item=s.dailyClose.attempts[s.lease.key];
       if(!field||item[field]>=1||item.outcome)throw error('KIS_SCHEDULE_QUOTA_HTTP_EXHAUSTED',429);item[field]++;item.httpAttempts++;}
@@ -188,7 +190,7 @@ function createScheduledQuota({directory,now=Date.now,io=fs,verifyStorage=()=>fa
       return {ready:true,reason:null,storage:'PERSISTENT_DISK',day:clock.date,queriesReservedToday:current?s.queries:0,httpReservedToday:current?s.httpReserved:0,
         httpAttemptsToday:current?s.httpAttempts:0,slots:current?s.slots:{},attempts:current?s.attempts:{},probeIssued:current?s.probeIssued:false,leaseActive:Boolean(s.lease),nextAt:s.nextAt,
         version:s.version,rollbackProtection:'VERIFIED_V3_ANCHOR',legacyRollback:'SHARED_AUTOMATIC_COLLECTION_BLOCKED',
-        afterClose:current&&s.afterClose?structuredClone(s.afterClose):null,dailyClose:current&&s.dailyClose?structuredClone(s.dailyClose):null};
+        afterClose:current&&s.afterClose?structuredClone(s.afterClose):null,manualClose:current&&s.manualClose?structuredClone(s.manualClose):null,dailyClose:current&&s.dailyClose?structuredClone(s.dailyClose):null};
     }catch(e){blocked=/^KIS_SCHEDULE_/.test(e.code??'')?e.code:'KIS_SCHEDULE_QUOTA_STORAGE_INVALID';return status();}
   }
   function beginDailyClose(context){return transaction(s=>{const clock=kst(now()),phase=phaseAt(clock);

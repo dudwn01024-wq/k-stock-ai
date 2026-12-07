@@ -44,7 +44,7 @@ function createExpandedRecommendationRuns({
   history=null,codeVersion=null,deepLimit=DEFAULT_DEEP_LIMIT,
   fastConcurrency=DEFAULT_FAST_CONCURRENCY,deepConcurrency=DEFAULT_DEEP_CONCURRENCY,
   aiEnabled=false,analyze=null,now=Date.now,makeId=randomUUID,maxEntries=MAX_RUNS_IN_MEMORY,
-  logFailure=line=>console.warn(line),logTiming=line=>console.info(line),getReuseContext=()=>null,onCompleted=()=>{},prepareReportSupply=null
+  logFailure=line=>console.warn(line),logTiming=line=>console.info(line),getReuseContext=()=>null,onCompleted=()=>{},prepareReportSupply=null,prepareManualSupply=null
 }){
   if(![loadUniverse,fastScreen,deepReview,rank,logFailure].every(x=>typeof x==='function'))throw problem('EXPANDED_RUN_CONFIG_INVALID');
   if(!Number.isInteger(deepLimit)||deepLimit<20||deepLimit>60||
@@ -121,6 +121,7 @@ function createExpandedRecommendationRuns({
     }catch{throw problem('EXPANDED_REUSE_GUARD_UNAVAILABLE',503);}
   }
   function start({reportOnly=false}={}){
+    if(activeId&&!reportOnly&&runs.get(activeId)?.reportOnly&&prepareManualSupply)throw problem('EXPANDED_REPORT_IN_PROGRESS',409);
     if(activeId)return {...get(activeId),alreadyRunning:true,externalCallsStarted:false};
     const reused=reportOnly?null:recentCompleted();
     if(reused)return reused;
@@ -207,6 +208,8 @@ function createExpandedRecommendationRuns({
         failureStage='DEEP_REVIEW';
         const reportSupply=reportOnly?await prepareReportSupply?.(deepTargets,runId,x=>{run.reportDiagnostics.supply=x;}):null;
         if(reportOnly&&!(reportSupply instanceof Map&&reportSupply.size>0))throw problem('EXPANDED_REPORT_SUPPLY_UNAVAILABLE');
+        let manualSupply=null;
+        if(!reportOnly&&prepareManualSupply)try{manualSupply=await prepareManualSupply(deepTargets,runId);}catch{}
         const deep=await mapBounded(deepTargets,deepConcurrency,async(stock)=>{
           const observed={deepReviewRequests:0,newsRequests:0,failedRequests:0};
           const recordRequest=(category,failed=false)=>{
@@ -220,7 +223,7 @@ function createExpandedRecommendationRuns({
             else if(reportOnly&&category==='deep')run.reportDiagnostics.deepRequestFailures++;
           };
           try{
-            const item=await deepReview(stock,{recordRequest,recordFailure,...(reportOnly?{reportSupply}:{})});
+            const item=await deepReview(stock,{recordRequest,recordFailure,...(reportOnly?{reportSupply}:manualSupply instanceof Map?{manualSupply}:{})});
             if(!item||!Number.isFinite(item.score))
               throw problem('EXPANDED_DEEP_RESULT_INVALID');
             const linked=attachOutcomeBaseline(item,stock);
