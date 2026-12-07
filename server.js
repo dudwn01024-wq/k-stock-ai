@@ -4546,7 +4546,7 @@ const expandedRuns=createExpandedRecommendationRuns({
   aiEnabled:expandedConfig.aiEnabled
 });
 registerExpandedRecommendationRoutes(app,expandedRuns,{mode:recommendationUniverseMode,history:recommendationHistory});
-registerLatestKisRecommendations(app,autonomousKis);
+registerLatestKisRecommendations(app,autonomousKis,{readDetailSupply:resolveGeneralSupply});
 // Same private site and disk. Favorites refresh is explicitly opt-in and never runs alongside the old scheduler.
 const favoriteAutomatic=process.env.KSTOCK_FAVORITES_AUTO_REFRESH_ENABLED==='true';
 const {createFavoriteStore,createFavoriteRefresh,registerFavoriteRoutes}=require('./services/stockFavorites');
@@ -5185,7 +5185,7 @@ const recentLow20 =
       // 측정값을 유지하고 엔진에서 필수 데이터 부족을 차단
 
       scheduledSupply.rememberDetail(symbol,{symbol,currentPrice,chartAnalysis,marketContext:rawMarketContext,sourceIntegrity:rows.latestSourceIntegrity});
-      const currentSupply=scheduledSupply.resolve(symbol);
+      const currentSupply=resolveGeneralSupply(symbol,latestRow?.date)??scheduledSupply.resolve(symbol);
       if(currentSupply){rawMarketContext.foreignerNet=currentSupply.foreignerNet;rawMarketContext.institutionNet=currentSupply.institutionNet;rawMarketContext.supplyAssessment=currentSupply;}
       const dataMetadata=analysisMetadata(quote,latestRow,analysisPrice,currentSupply?currentSupply.metadata??null:undefined);
       const effectiveForeignerNet=currentSupply?currentSupply.foreignerNet:foreignerNet;

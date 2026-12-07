@@ -5,7 +5,7 @@ const {assessIntradaySupply,supplyMetadata,kst,POLICY}=require('./kisIntradaySup
 const {VERSION}=require('./kisRecommendationStore');
 const {isNaverKrStockItemCode}=require('./naverKrStockItemCode');
 const {createHash}=require('node:crypto');
-const {createKisDailyInvestor,assessDailyInvestor}=require('./kisDailyInvestor');
+const {createKisDailyInvestor,assessDailyInvestor,verifiedDailyAssessment}=require('./kisDailyInvestor');
 const {createAfterCloseOnce,SPEC}=require('./kisAfterCloseOnce');
 const {createAfterCloseDaily}=require('./kisAfterCloseDaily');
 const {POLICY:DAILY_POLICY}=require('./kisAfterClosePolicy');
@@ -171,11 +171,19 @@ function createAutonomousKisRecommendations({env={},store,quota,now=Date.now,tim
   return Object.freeze({runtime:{...runtime,scheduled},scheduled,adopt,select,latest,tick,start,stop,status,resolve,runAfterCloseOnce,
     restorationEvidence,dailyScheduleStatus:()=>dailySchedule.readiness(),afterCloseStatus:()=>({...afterClose.readiness(),savedDailySnapshots:state?.dailySnapshots?.length??0})});
 }
-function registerLatestKisRecommendations(app,service){
+function registerLatestKisRecommendations(app,service,{readDetailSupply=()=>null,now=Date.now}={}){
   app.get('/api/stock/recommendations/latest-kis',(req,res)=>{
     res.set('Cache-Control','no-store');
     if(Object.keys(req.query).some(x=>x!=='symbol')||req.query.symbol!==undefined&&!isNaverKrStockItemCode(req.query.symbol))return res.status(400).json({error:'KIS_RECOMMENDATION_INPUT_INVALID'});
-    try{res.json(service.latest(req.query.symbol));}catch{res.status(503).json({error:'KIS_RECOMMENDATION_NOT_READY'});}
+    try{
+      const symbol=req.query.symbol,view=service.latest(symbol),day=kst(now())?.date;
+      const shared=symbol&&day?readDetailSupply(symbol,day):null;
+      // Only the requested detail symbol can use a verified same-day general-analysis receipt.
+      // The original recommendation list, historical evidence and other signals are untouched.
+      const sameDay=shared?.symbol===symbol&&shared?.sourceTradeDate===day&&shared?.status==='READY'&&
+        verifiedDailyAssessment(shared,shared.foreignerNet,shared.institutionNet);
+      res.json(sameDay?{...view,symbol,assessment:shared,projection:null}:view);
+    }catch{res.status(503).json({error:'KIS_RECOMMENDATION_NOT_READY'});}
   });
 }
 module.exports={createAutonomousKisRecommendations,registerLatestKisRecommendations};
