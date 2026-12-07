@@ -799,10 +799,11 @@ const calculateStrategy =
         : null;
 
     // Recommendation supply is KIS-only; a missing cache remains pending.
-    const reportSupply=recommendationRequestContext.getStore()?.reportSupply;
+    const requestContext=recommendationRequestContext.getStore();
+    const reportSupply=requestContext?.reportSupply;
     const intradaySupplyAssessment=reportSupply instanceof Map?
       (reportSupply.get(symbol)??{foreignerNet:null,institutionNet:null,screeningPassed:null,metadata:null,status:'UNAVAILABLE'}):
-      scheduledSupply.resolve(symbol);
+      ((requestContext?.manualExpanded?generalSupplyCache.resolve(symbol,rows[0]?.date):null)??scheduledSupply.resolve(symbol));
     const foreignerNet=intradaySupplyAssessment.foreignerNet;
     const institutionNet=intradaySupplyAssessment.institutionNet;
     const supplyMetadata=intradaySupplyAssessment.metadata;
@@ -4501,16 +4502,26 @@ const screeningSnapshotReuse=createScreeningSnapshotReuse();
 let currentFastScreen=null;
 const {createReportSupply}=require('./services/afterCloseDiscordSupply');
 const kstockReportSupply=createReportSupply({env:process.env,quota:scheduledQuota});
+const {createGeneralSupplyCache}=require('./services/generalSupplyCache');
+const generalSupplyCache=createGeneralSupplyCache({directory:'/var/data/k-stock-general-supply-v1',storageReady:()=>scheduledQuota.status().ready===true});
 const expandedRuns=createExpandedRecommendationRuns({
-  prepareReportSupply:kstockReportSupply.collect,
-  getReuseContext:()=>scheduledSupply.reuseContext(),onCompleted:input=>autonomousKis.adopt(input),
+  prepareReportSupply:async (...args)=>{
+    const supply=await kstockReportSupply.collect(...args);
+    const result=generalSupplyCache.publish(supply);
+    console.info('[K-Stock AI] General analysis supply refresh '+JSON.stringify(result));
+    return supply;
+  },
+  getReuseContext:()=>{
+    const saved=generalSupplyCache.reuseContext(),scheduled=scheduledSupply.reuseContext();
+    return saved?require('node:crypto').createHash('sha256').update(JSON.stringify([scheduled,saved])).digest('hex'):scheduled;
+  },onCompleted:input=>autonomousKis.adopt(input),
   loadUniverse:async()=>{
     currentFastScreen=createKisRecommendationFastScreen({fetchDaily:fetchKisDailyOHLCV,reuse:screeningSnapshotReuse});
     return expandedUniverse.load();
   },
   fastScreen:stock=>currentFastScreen.screen(stock),
   deepReview:(stock,{recordRequest,recordFailure,reportSupply})=>
-    recommendationRequestContext.run({recordRequest,recordFailure,reportSupply},()=>buildRecommendationResult(stock,{intradayVolume:true,dailySnapshot:currentFastScreen.snapshot(stock.symbol)})),
+    recommendationRequestContext.run({recordRequest,recordFailure,reportSupply,manualExpanded:!(reportSupply instanceof Map)},()=>buildRecommendationResult(stock,{intradayVolume:true,dailySnapshot:currentFastScreen.snapshot(stock.symbol)})),
   rank:rankRecommendationResults,history:recommendationHistory,
   codeVersion:process.env.RENDER_GIT_COMMIT||('SOURCE_SHA256:'+hash([buildRecommendationResult,calculateStrategy,rankRecommendationResults].map(fn=>fn.toString()).join('\n'))),
   analyze:analyzeRecommendationsWithGemini,deepLimit:expandedConfig.deepLimit,

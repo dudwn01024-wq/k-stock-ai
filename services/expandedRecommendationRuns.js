@@ -243,6 +243,11 @@ function createExpandedRecommendationRuns({
         const finalStatus=run.stats.fastFailed||run.stats.fastInsufficient||run.stats.deepFailed?'PARTIAL':'COMPLETED';
         run.status=finalStatus;
         run.scanCompletedAt=timestamp();
+        if(!reportOnly){
+          const day=new Date(Date.parse(run.scanCompletedAt)+9*60*60*1000).toISOString().slice(0,10);
+          const confirmed=ranked.filter(x=>x.supplyAssessment?.source==='KIS_DAILY_INVESTOR'&&x.supplyAssessment.status==='READY'&&x.supplyAssessment.sourceTradeDate===day).length;
+          try{logTiming('[K-Stock AI] General analysis supply coverage '+JSON.stringify({date:day,selected:run.stats.deepTargetCount,reviewed:ranked.length,confirmed}));}catch{}
+        }
         // Preserve the entire pre-supply deep pool, including currently excluded
         // results. Never seed an autonomous pool from the final visible subset.
         if(!reportOnly)try{const latest=await onCompleted({id:runId,mode:'expanded500',scanStartedAt:run.scanStartedAt,
