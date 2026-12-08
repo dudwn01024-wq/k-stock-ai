@@ -104,3 +104,74 @@ test('eligible rows finishing after the cutoff are diagnosed without a dispatch'
   assert.deepEqual(calls,['GET']);
   assert.equal(audit[1].details.decision,'ELIGIBLE_ROWS');assert.equal(audit[1].details.beforeCutoff,false);
 });
+
+
+function waitRow(i=1){
+  const x=row(i);
+  x.grade='CHASE_CAUTION';
+  x.newsAssessment={newsPassed:true};
+  Object.assign(x.strategy,{trendPassed:true,volumePassed:true,supplyPassed:true,
+    currentPrice:10400,entryPrice:10000,stopLossPrice:9700,takeProfitPrice:11000});
+  x.riskReward={available:true,classification:'CHASE_CAUTION',currentRiskRewardRatio:0.86,entryRiskRewardRatio:3.33};
+  return x;
+}
+test('when there are zero recommendations, verified entry watch is distinctly labeled with the existing levels',()=>{
+  const r=run([waitRow()]);
+  assert.deepEqual(reportRows(r,day),[]);
+  const message=formatReport(r,day);
+  assert.match(message,/장 마감 추천 0종목/);
+  assert.match(message,/진입 대기 1종목/);
+  assert.match(message,/기준가 10,400원 · 대기 진입가 10,000원/);
+  assert.match(message,/손절가 9,700원 · 익절가 11,000원/);
+  assert.doesNotMatch(message,/https?:/);
+});
+test('wait list excludes stale, unverified, incomplete, weaker and at-target cases',()=>{
+  const rows=Array.from({length:13},(_,i)=>waitRow(i+1));
+  rows[0].dataMetadata.daily.sourceBusinessDate='2026-12-04';
+  rows[1].supplyAssessment.sourceTradeDate='2026-12-04';
+  rows[2].newsAssessment.newsPassed=false;
+  rows[3].strategy.supplyPassed=false;
+  rows[4].strategy.trendPassed=null;
+  rows[5].strategy.volumePassed=false;
+  rows[6].strategy.signal='WAIT';
+  rows[7].riskReward.entryRiskRewardRatio=0.99;
+  rows[8].riskReward.currentRiskRewardRatio=1;
+  rows[9].strategy.currentPrice=rows[9].strategy.takeProfitPrice;
+  rows[10].strategy.stopLossPrice=null;
+  rows[11].requiredDataStatus='INSUFFICIENT_DATA';
+  rows[12].riskReward.available=false;
+  assert.equal(formatReport(run(rows),day),null);
+  assert.equal(formatReport({...run([waitRow()]),status:'FAILED'},day),null);
+});
+test('priority recommendations keep their places and both sections share the existing five-row limit',()=>{
+  const rows=[waitRow(1),waitRow(11),waitRow(11),waitRow(12),waitRow(13),row(1),row(2),row(3),row(4)];
+  const r=run(rows);
+  assert.deepEqual(reportRows(r,day).map(x=>x.code),['000001','000002','000003','000004']);
+  const message=formatReport(r,day);
+  assert.match(message,/장 마감 추천 4종목/);assert.match(message,/진입 대기 1종목/);
+  assert.match(message,/대기 1\. 테스트11 /);assert.doesNotMatch(message,/대기 1\. 테스트1 |테스트12 |테스트13 /);
+  const full=formatReport(run([...rows,row(5)]),day);
+  assert.match(full,/장 마감 추천 5종목/);assert.doesNotMatch(full,/진입 대기/);
+});
+test('wait-only report posts once on the existing schedule, with count only in audit',async t=>{
+  const audit=[], result=run([waitRow()]);
+  const {calls,options}=await setup(t,{audit:x=>audit.push(x),runs:{isRunning:()=>false,start:()=>result,wait:async()=>result}});
+  let body;
+  const fetchImpl=async(url,req)=>{if(req.method==='POST')body=JSON.parse(req.body);return options.fetchImpl(url,req);};
+  const a=createAfterCloseDiscord({...options,fetchImpl});
+  assert.equal(await a.tick(),'SENT');
+  assert.equal(await createAfterCloseDiscord({...options,fetchImpl}).tick(),'ALREADY_CLAIMED');
+  assert.deepEqual(calls,['GET','POST']);
+  assert.match(body.content,/장 마감 추천 0종목/);assert.match(body.content,/진입 대기 1종목/);
+  assert.equal(audit[1].details.decision,'ENTRY_WATCH_ONLY');
+  assert.equal(audit[1].details.selected,0);
+  assert.equal(audit[1].details.waitingSelected,1);
+  assert.doesNotMatch(JSON.stringify(audit),/테스트|10,400|000001/);
+});
+test('wait-only report is not sent at or after the existing cutoff',async t=>{
+  const result=run([waitRow()]);let finished=false;
+  const {calls,options}=await setup(t,{now:()=>Date.parse(day+(finished?'T11:00:00Z':'T08:30:00Z')),
+    runs:{isRunning:()=>false,start:()=>result,wait:async()=>{finished=true;return result;}}});
+  assert.equal(await createAfterCloseDiscord(options).tick(),'NO_VERIFIED_RECOMMENDATIONS');
+  assert.deepEqual(calls,['GET']);
+});

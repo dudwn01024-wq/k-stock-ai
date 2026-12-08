@@ -7,13 +7,27 @@ const {verifiedDailyAssessment}=require('./kisDailyInvestor');
 
 const sendAfter=17*60+30, sendBefore=20*60, maxRows=5;
 const format=new Intl.NumberFormat('ko-KR',{maximumFractionDigits:2});
+function reportName(value){return typeof value==='string'?value.replace(/[^\p{L}\p{N} .()&+-]/gu,' ').replace(/\s+/g,' ').trim().slice(0,45):'';}
+function entryWatch(item){
+  const s=item.strategy, rr=item.riskReward;
+  if(item.grade!=='CHASE_CAUTION'||s.signal!=='BUY_CANDIDATE'||
+    ![s.trendPassed,s.volumePassed,s.supplyPassed,item.newsAssessment?.newsPassed].every(x=>x===true)||
+    rr?.available!==true||rr.classification!=='CHASE_CAUTION'||
+    !Number.isFinite(rr.currentRiskRewardRatio)||rr.currentRiskRewardRatio<=0||rr.currentRiskRewardRatio>=1||
+    !Number.isFinite(rr.entryRiskRewardRatio)||rr.entryRiskRewardRatio<1)return null;
+  const {currentPrice,entryPrice,stopLossPrice,takeProfitPrice}=s;
+  if(![currentPrice,entryPrice,stopLossPrice,takeProfitPrice].every(x=>Number.isFinite(x)&&x>0&&x<=1e9)||
+    !(stopLossPrice<entryPrice&&entryPrice<currentPrice&&currentPrice<takeProfitPrice))return null;
+  const name=reportName(item.stockName);
+  return name?{name,code:item.symbol,currentPrice,entryPrice,stopLossPrice,takeProfitPrice}:null;
+}
 function classifyReport(run,date){
   const diagnostics={decision:'INVALID_SCAN',rowsReviewed:0,eligible:0,selected:0,rejected:{},
     conditions:{trend:{missing:0,failed:0},volume:{missing:0,failed:0},supply:{missing:0,failed:0},news:{missing:0,failed:0}}};
-  const rows=[];
+  const rows=[], waiting=[], watchCandidates=[];
   if(sourceDate(date)!==date||!['COMPLETED','PARTIAL'].includes(run?.status)||
     kst(run.scanStartedAt)?.date!==date||kst(run.scanStartedAt)?.minute<15*60+40||
-    kst(run.scanCompletedAt)?.date!==date) return {rows,diagnostics};
+    kst(run.scanCompletedAt)?.date!==date) return {rows,waiting,diagnostics};
   const used=new Set();
   const reject=reason=>{diagnostics.rejected[reason]=(diagnostics.rejected[reason]??0)+1;};
   for(const item of run.recommendations??[]){
@@ -29,28 +43,48 @@ function classifyReport(run,date){
     if(a?.source!=='KIS_DAILY_INVESTOR'||a.status!=='READY'||a.dateBasis!=='PROVIDER_BUSINESS_DATE'||
       sourceDate(a.sourceTradeDate)!==date||!verifiedDailyAssessment(a,s.foreignerNet,s.institutionNet)){reject('SAME_DAY_KIS_SUPPLY_UNVERIFIED');continue;}
     if(item.requiredDataStatus!=='VALID'){reject('REQUIRED_DATA_INCOMPLETE');continue;}
-    if(item.grade!=='PRIORITY_CANDIDATE'){reject('NOT_PRIORITY_CANDIDATE');continue;}
+    if(item.grade!=='PRIORITY_CANDIDATE'){
+      reject('NOT_PRIORITY_CANDIDATE');
+      const watch=entryWatch(item);
+      if(watch)watchCandidates.push(watch);
+      continue;
+    }
     if(s.signal!=='BUY_CANDIDATE'){reject('NOT_BUY_CANDIDATE');continue;}
     const {currentPrice,entryPrice,stopLossPrice,takeProfitPrice}=s;
     if(![currentPrice,entryPrice,stopLossPrice,takeProfitPrice].every(x=>typeof x==='number'&&Number.isFinite(x)&&x>0&&x<=1e9)||
       !(stopLossPrice<entryPrice&&entryPrice<=currentPrice&&currentPrice<takeProfitPrice)){reject('LEVELS_INVALID');continue;}
-    const name=typeof item.stockName==='string'?item.stockName.replace(/[^\p{L}\p{N} .()&+-]/gu,' ').replace(/\s+/g,' ').trim().slice(0,45):'';
+    const name=reportName(item.stockName);
     if(!name){reject('NAME_MISSING');continue;}
     used.add(item.symbol);diagnostics.eligible++;
     if(rows.length<maxRows)rows.push({name,code:item.symbol,currentPrice,entryPrice,stopLossPrice,takeProfitPrice});
   }
+  for(const watch of watchCandidates){
+    if(rows.length+waiting.length>=maxRows)break;
+    if(used.has(watch.code))continue;
+    used.add(watch.code);waiting.push(watch);
+  }
   diagnostics.selected=rows.length;
-  diagnostics.decision=rows.length?'ELIGIBLE_ROWS':'NO_ELIGIBLE_ROWS';
-  return {rows,diagnostics};
+  diagnostics.waitingSelected=waiting.length;
+  diagnostics.decision=rows.length?'ELIGIBLE_ROWS':waiting.length?'ENTRY_WATCH_ONLY':'NO_ELIGIBLE_ROWS';
+  return {rows,waiting,diagnostics};
 }
 function reportRows(run,date){return classifyReport(run,date).rows;}
-function formatReport(run,date){return formatRows(reportRows(run,date),date);}
-function formatRows(rows,date){
-  if(!rows.length)return null;
+function formatReport(run,date){
+  const {rows,waiting}=classifyReport(run,date);
+  return formatRows(rows,date,waiting);
+}
+function formatRows(rows,date,waiting){
+  if(!rows.length&&!waiting.length)return null;
   const out=[`K-Stock | ${date} 장 마감 추천 ${rows.length}종목`,'기준가 = 해당 거래일 KRX 종가'];
   for(const [i,r] of rows.entries())out.push(`\n${i+1}. ${r.name} (${r.code})`,
     `기준가 ${format.format(r.currentPrice)}원 · 진입가 ${format.format(r.entryPrice)}원`,
     `손절가 ${format.format(r.stopLossPrice)}원 · 익절가 ${format.format(r.takeProfitPrice)}원`);
+  if(waiting.length){
+    out.push(`\n진입 대기 ${waiting.length}종목 · 진입가 부근에서 지지가 확인되는지 다시 판단`);
+    for(const [i,r] of waiting.entries())out.push(`\n대기 ${i+1}. ${r.name} (${r.code})`,
+      `기준가 ${format.format(r.currentPrice)}원 · 대기 진입가 ${format.format(r.entryPrice)}원`,
+      `손절가 ${format.format(r.stopLossPrice)}원 · 익절가 ${format.format(r.takeProfitPrice)}원`);
+  }
   out.push('\n앱에서 계산한 참고가이며 자동 주문하지 않습니다.');
   return out.join('\n');
 }
@@ -98,9 +132,9 @@ function createAfterCloseDiscord({env={},runs,calendar=()=>false,canRun=()=>fals
       if(!canRun()||runs.isRunning()){await append('SCAN_BUSY');return 'SCAN_BUSY';}
       const start=runs.start({reportOnly:true});
       const result=await runs.wait(start.runId);
-      const sendClock=kst(now()), {rows,diagnostics}=classifyReport(result,date);
+      const sendClock=kst(now()), {rows,waiting,diagnostics}=classifyReport(result,date);
       const beforeCutoff=sendClock?.date===date&&sendClock.minute<sendBefore;
-      const content=formatRows(rows,date);
+      const content=formatRows(rows,date,waiting);
       const n=value=>Number.isSafeInteger(value)&&value>=0?value:null;
       const scan=result?.stats, requests=result?.requestStats, extra=result?.reportDiagnostics;
       const supply=extra?.supply;
